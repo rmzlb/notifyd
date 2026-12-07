@@ -364,6 +364,11 @@ impl WhatsappConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct PushConfig {
+    /// Firebase service account JSON (raw JSON or standard base64) for FCM HTTP v1 API.
+    #[serde(default)]
+    pub fcm_service_account_json: Option<String>,
+    /// Legacy FCM server key (deprecated/removed by Google in June 2024; kept as fallback only).
+    #[serde(default)]
     pub fcm_server_key: Option<String>,
     /// URL-safe base64-encoded raw VAPID private key, without padding.
     pub vapid_private_key: Option<String>,
@@ -471,15 +476,37 @@ impl ApnsConfig {
 
 impl PushConfig {
     pub fn from_env() -> Option<Self> {
-        let fcm_server_key = std::env::var("FCM_SERVER_KEY").ok();
-        let vapid_private_key = std::env::var("VAPID_PRIVATE_KEY").ok();
+        let fcm_service_account_json = std::env::var("FCM_SERVICE_ACCOUNT_JSON")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .or_else(|| {
+                std::env::var("FCM_SERVICE_ACCOUNT_PATH")
+                    .ok()
+                    .and_then(|p| std::fs::read_to_string(p.trim()).ok())
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty())
+            });
+        let fcm_server_key = std::env::var("FCM_SERVER_KEY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let vapid_private_key = std::env::var("VAPID_PRIVATE_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
         let vapid_private_key_pem = std::env::var("VAPID_PRIVATE_KEY_PEM")
             .ok()
-            .map(|v| v.replace("\\n", "\n"));
-        let vapid_public_key = std::env::var("VAPID_PUBLIC_KEY").ok();
-        let vapid_subject = std::env::var("VAPID_SUBJECT").ok();
+            .map(|v| v.replace("\\n", "\n"))
+            .filter(|v| !v.trim().is_empty());
+        let vapid_public_key = std::env::var("VAPID_PUBLIC_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let vapid_subject = std::env::var("VAPID_SUBJECT")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
 
-        if fcm_server_key.is_none()
+        if fcm_service_account_json.is_none()
+            && fcm_server_key.is_none()
             && vapid_private_key.is_none()
             && vapid_private_key_pem.is_none()
             && vapid_public_key.is_none()
@@ -488,6 +515,7 @@ impl PushConfig {
         }
 
         Some(Self {
+            fcm_service_account_json,
             fcm_server_key,
             vapid_private_key,
             vapid_private_key_pem,
