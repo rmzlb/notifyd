@@ -221,6 +221,63 @@ async fn ios_concurrent_claims_leave_only_one_recipient_per_token() {
     f.cleanup().await;
 }
 
+// Keep the initial subscription uncommitted until the opt-out arrives.
+// Using the actual wait chain avoids relying on the machine's timing.
+async fn blocked_by(pool: &PgPool, pid: i32) -> i32 {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let waiting: Option<i32> = sqlx::query_scalar(
+                "SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid)) LIMIT 1",
+            )
+            .bind(pid)
+            .fetch_optional(pool)
+            .await
+            .unwrap();
+            if let Some(waiting) = waiting {
+                return waiting;
+            }
+        }
+    })
+    .await
+    .expect("registration did not reach the database barrier")
+}
+
+#[tokio::test]
+async fn ios_sign_out_wins_over_an_inflight_registration() {
+    let f = Fixture::new().await;
+    let id = Uuid::new_v4();
+    let payload = registration(id, "a", 0);
+    let mut tx = f.pool.begin().await.unwrap();
+    let writer: i32 = sqlx::query_scalar(
+        "INSERT INTO subscribers(project_id,id) VALUES ($1,'a') RETURNING pg_backend_pid()",
+    )
+    .bind(&f.projects[0])
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+
+    let (registered, revoked) = tokio::join!(f.call(0, "POST", PATH, &payload), async {
+        let registration = blocked_by(&f.pool, writer).await;
+        let revoke = json!({"installation_id":id, "subscriber_id":"a"});
+        let request = f.call(0, "DELETE", PATH, &revoke);
+        tokio::pin!(request);
+        tokio::select! {
+            result = &mut request => {
+                tx.commit().await.unwrap();
+                result
+            }
+            _ = blocked_by(&f.pool, registration) => {
+                tx.commit().await.unwrap();
+                request.await
+            }
+        }
+    });
+    let devices = f.devices(0).await;
+    f.cleanup().await;
+    assert_eq!((registered.0, revoked.0), (StatusCode::OK, StatusCode::OK));
+    assert!(devices.is_empty(), "registration survived sign-out");
+}
+
 #[tokio::test]
 async fn ios_dispatch_never_exposes_message_or_action_and_drops_only_the_dead_address() {
     use crate::{connectors::SendRequest, db::Job, worker::dispatch_push};

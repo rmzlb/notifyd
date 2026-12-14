@@ -119,19 +119,27 @@ pub async fn register(
     Ok(Json(json!({"success":true})))
 }
 
-// Serialise the two overlapping unique constraints. The lock lasts for this
-// short transaction only. There are no provider calls under the lock.
+// Both writes take the same short lock. A sign-out must also wait for an
+// uncommitted registration that the DELETE snapshot cannot see yet.
+async fn registration_transaction(
+    pool: &sqlx::PgPool,
+    project: &str,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 25))")
+        .bind(project)
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 async fn bind(
     pool: &sqlx::PgPool,
     project: &str,
     req: &Registration,
     sandbox: bool,
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 25))")
-        .bind(project)
-        .execute(&mut *tx)
-        .await?;
+    let mut tx = registration_transaction(pool, project).await?;
     sqlx::query("INSERT INTO subscribers (project_id,id) VALUES ($1,$2) ON CONFLICT DO NOTHING")
         .bind(project)
         .bind(&req.subscriber_id)
@@ -166,10 +174,14 @@ pub async fn revoke(
     Json(req): Json<Subscription>,
 ) -> Reply {
     let project = extract_project(&state, &headers).await?;
+    let mut tx = registration_transaction(&state.pool, &project.id)
+        .await
+        .map_err(db_error)?;
     sqlx::query(
         "DELETE FROM apns_installations WHERE project_id=$1 AND subscriber_id=$2 AND installation_id=$3"
     ).bind(&project.id).bind(&req.subscriber_id).bind(req.installation_id)
-        .execute(&state.pool).await.map_err(db_error)?;
+        .execute(&mut *tx).await.map_err(db_error)?;
+    tx.commit().await.map_err(db_error)?;
     Ok(Json(json!({"success":true})))
 }
 
