@@ -136,8 +136,9 @@ pub trait Connector: Send + Sync {
 ## Testing
 
 ```bash
-# Run all tests
-cargo test
+# Point DATABASE_URL at a dedicated PostgreSQL database ending in _test.
+# Enable the checked-in local iOS delivery gate with git config core.hooksPath .githooks.
+cargo test --locked
 
 # Run with logging
 RUST_LOG=notifyd=debug cargo test

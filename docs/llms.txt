@@ -309,6 +309,14 @@ DELETE /v1/workflows/runs/:id — Cancel a run
 
 ## PUSH TOKENS
 
+Private iOS alerts on a shared instance use APNS_PROJECTS_JSON and a project with push enabled.
+POST /v1/push/ios — Server registers subscriber_id from the session, installation_id (UUID), token
+(hexadecimal), topic (bundle), environment (production or sandbox), optional sound (boolean).
+DELETE /v1/push/ios — Revoke with subscriber_id and installation_id in the body before sign-out.
+POST /v1/push/ios/active — Body and result contain subscriber_ids (up to 500 candidates).
+The push channel delivers generic alerts to these installations, without message text or links.
+Refresh on launch. See docs/API.md and docs/CONNECTORS.md for isolation and expiry.
+
 POST /v1/push-tokens — Register push token
 Body: {"subscriber_id": "user-1", "token": "<device token>", "platform": "apns" | "fcm" | "web", "device_name": "iPhone"}
 Web Push subscriptions: {"subscriber_id", "endpoint", "p256dh", "auth"}. A subscriber may hold several tokens; a push

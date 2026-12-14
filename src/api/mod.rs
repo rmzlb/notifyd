@@ -3,6 +3,9 @@ pub mod auth;
 pub mod channels;
 pub mod health;
 pub mod inbox;
+pub mod ios;
+#[cfg(test)]
+mod ios_tests;
 pub mod jobs;
 pub mod preferences;
 pub mod projects;
@@ -135,6 +138,8 @@ fn api_routes(state: Arc<AppState>) -> Router {
         )
         // Push tokens — BUG FIX #4: split list-by-subscriber and delete-by-uuid
         .route("/push/vapid-public-key", get(push_tokens::vapid_public_key))
+        .route("/push/ios", post(ios::register).delete(ios::revoke))
+        .route("/push/ios/active", post(ios::active))
         .route("/push-tokens", post(push_tokens::register_token))
         .route(
             "/push-tokens/subscriber/{subscriber_id}",

@@ -192,6 +192,31 @@ job payload: `{"whatsapp": {"template": {...}}}`.
 A subscription the push service rejects permanently (404/410, bad request) is
 deleted, so it stops failing every send. Pacing `PUSH_RATE_PER_SEC` (50).
 
+## Private iOS alerts
+
+For shared instances, set `APNS_PROJECTS_JSON` in the deployment secret store.
+Its value is a JSON object keyed by authenticated project ID. Each value is an
+array of objects with these fields.
+
+| Field | Meaning |
+|---|---|
+| `topic` | Bundle ID signed for this application |
+| `sandbox` | Boolean, true for the development APNs environment and false for distribution |
+| `key_id` | Apple key ID |
+| `team_id` | Developer team that owns the bundle |
+| `private_key_pem` | Contents of the corresponding .p8 file including the PEM lines |
+
+The TOML equivalent is one `[[connectors.apns_projects."<project>"]]` table per
+environment. The same topic and environment can belong to only one project.
+Provide matching credentials for each environment in use. Leave the legacy
+single-topic settings below unset. Enable the project's `push` channel and
+apply the additive migrations before enabling clients.
+
+Use [the installation API](API.md#private-ios-alerts) to enroll these devices.
+The lock screen carries a generic French alert. The app opens its authenticated
+inbox. Apple receives no sender, message body, record link or routing data.
+Web Push and FCM keep their own message formats and configuration.
+
 ## APNs (iOS, native)
 
 Token-based authentication with the `.p8` key from the Apple Developer
