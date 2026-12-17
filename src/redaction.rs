@@ -6,7 +6,7 @@
 //! accepts the message; after that, only metadata is read: the e-mail
 //! envelope (`cc`, `reply_to`) for `GET /v1/jobs/:id` and the `tags` for the
 //! template metrics. Everything else is dropped by the SQL function
-//! `redact_job_payload` (migration 025), which replaces the payload with the
+//! `redact_job_payload` (migration 026), which replaces the payload with the
 //! kept keys plus `redacted_at` and `content_bytes` (the size of what left).
 //!
 //! When:

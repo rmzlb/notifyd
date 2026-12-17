@@ -569,7 +569,7 @@ async fn finalize_job_result(state: &Arc<AppState>, job: &Job, result: SendResul
 /// cleared: the job now stands for the message just sent.
 ///
 /// The same write drops the message content from the payload (migration
-/// 025, src/redaction.rs): nothing reads it after the provider has it.
+/// 026, src/redaction.rs): nothing reads it after the provider has it.
 pub(crate) async fn mark_sent(
     pool: &sqlx::PgPool,
     job_id: uuid::Uuid,
