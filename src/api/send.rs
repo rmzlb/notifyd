@@ -476,7 +476,12 @@ pub async fn send_notification(
             "rcs" => rcs_from,
             _ => None,
         };
-        if let Some(reason) = state.config.connectors.refusal(channel, sender_override) {
+        if let Some(reason) =
+            state
+                .config
+                .connectors
+                .project_refusal(&project.id, channel, sender_override)
+        {
             tracing::warn!("project {} asked for {}: {}", project.id, channel, reason);
             skipped.push(json!({ "channel": channel, "reason": reason }));
             refusals.push(reason);
@@ -1339,7 +1344,11 @@ pub async fn batch_notification(
                 "rcs" => rcs_from,
                 _ => None,
             };
-            let reason = state.config.connectors.refusal(channel, sender_override)?;
+            let reason =
+                state
+                    .config
+                    .connectors
+                    .project_refusal(&project.id, channel, sender_override)?;
             Some((channel, reason))
         })
         .collect();

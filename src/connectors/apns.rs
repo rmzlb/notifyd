@@ -17,6 +17,8 @@
 //! true, "background": true, "ttl_secs": 3600, "data": {...}}`. `url` is
 //! forwarded as a custom key.
 
+pub mod projects;
+
 use super::{Channel, Connector, Delivery, ProviderError, SendRequest, SendResult};
 use crate::config::ApnsConfig;
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
@@ -283,12 +285,12 @@ fn reason_of(body: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::connectors::ProviderErrorKind;
 
     /// Throw-away P-256 key generated for these tests only.
-    const TEST_KEY: &str = "-----BEGIN PRIVATE KEY-----
+    pub(crate) const TEST_KEY: &str = "-----BEGIN PRIVATE KEY-----
 MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgBSBA3f1UzAy+hv5Z
 ZsVup7Jjve9sJNA5PJnUUgQkjmmhRANCAAQFaKNnvcJu6GQlOyymgGWTNlXhbMeI
 qE7wkgWlbfA2Q5MegIe3BD98KwxLDfAAITCBleTv5NpB45V0CxTBsVCV

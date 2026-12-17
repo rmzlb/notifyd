@@ -122,6 +122,9 @@ All responses are JSON.
 | **GET** | `/v1/templates` | API Key | List templates |
 | **GET** | `/v1/templates/:id` | API Key | Get template |
 | **DELETE** | `/v1/templates/:id` | API Key | Delete template |
+| **POST** | `/v1/push/ios` | API Key | Bind or refresh an iOS installation |
+| **DELETE** | `/v1/push/ios` | API Key | Revoke the current owner's installation |
+| **POST** | `/v1/push/ios/active` | API Key | Filter subscribers with active iOS installations |
 | **POST** | `/v1/push-tokens` | API Key | Register push token |
 | **GET** | `/v1/push-tokens/subscriber/:id` | API Key | List push tokens |
 | **DELETE** | `/v1/push-tokens/:id` | API Key | Delete push token |
@@ -138,6 +141,34 @@ All responses are JSON.
 | **DELETE** | `/v1/admin/webhooks/:id` | Admin | Delete webhook |
 
 ---
+
+### Private iOS alerts
+
+Use the project API key on the server. Derive `subscriber_id` from the signed-in
+session. Keep the key and Apple's signing material on the server. Enable
+`push` for the project and [configure its bundles](CONNECTORS.md#private-ios-alerts).
+
+- `POST /v1/push/ios` accepts `subscriber_id`, a random per-installation UUID in
+  `installation_id`, the hexadecimal APNs device `token`, the bundle ID as
+  `topic`, `environment` (`production` or `sandbox`) and optional boolean `sound`
+  (default true). Refresh at launch and when the token changes. This creates
+  the subscriber if missing and leaves all existing contact details intact.
+  A concurrent claim moves a device to one owner within its project.
+- `DELETE /v1/push/ios` accepts a JSON body containing `subscriber_id` and
+  `installation_id`. Call on logout or opt-out. Repeated calls and stale
+  logouts succeed without removing the next user's registration.
+- Both operations return `{"success":true}`. Wrong bundle or environment returns
+  409. A disabled project channel returns 403 on registration. An invalid
+  device address returns 422.
+- `POST /v1/push/ios/active` takes `subscriber_ids` (up to 500 strings). It
+  returns `subscriber_ids` containing only candidates with a matching active
+  app registration. Addresses are private even on the token listing API.
+
+Send through the usual `push` channel. Each registered app receives a generic
+alert with sound according to its own preference. The worker discards message
+content and custom fields for these devices. Only registrations refreshed in
+the last 30 days and already bound when the job was created are eligible.
+An Apple rejection for a retired device cannot remove its replacement.
 
 ### POST /v1/send
 

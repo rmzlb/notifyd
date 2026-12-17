@@ -95,6 +95,8 @@ services:
       DIGEST_NOTIFY_EVERY: ${DIGEST_NOTIFY_EVERY:-1d}
       DIGEST_NOTIFY_LEVEL: ${DIGEST_NOTIFY_LEVEL:-warning}
       # APNs (iOS): all four or none. APNS_PRIVATE_KEY = contents of the .p8.
+      # Shared service: project-specific applications instead of the single legacy topic.
+      APNS_PROJECTS_JSON: ${APNS_PROJECTS_JSON:-}
       APNS_KEY_ID: ${APNS_KEY_ID:-}
       APNS_TEAM_ID: ${APNS_TEAM_ID:-}
       APNS_PRIVATE_KEY: ${APNS_PRIVATE_KEY:-}

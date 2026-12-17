@@ -67,6 +67,12 @@ pub async fn register_token(
             },
         );
 
+    if platform.eq_ignore_ascii_case("apns") && !state.config.connectors.apns_projects.is_empty() {
+        return Err((
+            StatusCode::CONFLICT,
+            Json(json!({"error":"Use the installation API for APNs"})),
+        ));
+    }
     sqlx::query(
         r#"
         INSERT INTO push_tokens (

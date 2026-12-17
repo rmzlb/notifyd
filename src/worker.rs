@@ -1,3 +1,5 @@
+mod ios;
+
 use crate::{
     connectors::{
         email::create_email_connector, in_app::InAppConnector, sms::SmsConnector, Channel,
@@ -1261,7 +1263,11 @@ async fn dispatch_job(state: &Arc<AppState>, job: &Job) -> SendResult {
 /// Push fans out to every registered token of the subscriber. The job is
 /// accepted when at least one token accepted it; a token that the push
 /// service rejects permanently is dropped so it stops failing every send.
-async fn dispatch_push(state: &Arc<AppState>, job: &Job, req: SendRequest) -> SendResult {
+pub(crate) async fn dispatch_push(
+    state: &Arc<AppState>,
+    job: &Job,
+    req: SendRequest,
+) -> SendResult {
     let Some(sub_id) = &job.subscriber_id else {
         return Err(ProviderError::permanent(
             "web-push",
@@ -1282,12 +1288,9 @@ async fn dispatch_push(state: &Arc<AppState>, job: &Job, req: SendRequest) -> Se
     .await
     .map_err(|e| ProviderError::transient("database", e.to_string()))?;
 
+    let ios_result = ios::deliver(state, job).await;
     if tokens.is_empty() {
-        warn!(
-            "No push tokens for subscriber {} in project {}",
-            sub_id, job.project_id
-        );
-        return Ok(Delivery::new("skipped", None));
+        return ios_result.unwrap_or_else(|| Ok(Delivery::new("skipped", None)));
     }
 
     // Web Push / FCM share one connector; APNs device tokens go to Apple
@@ -1305,14 +1308,19 @@ async fn dispatch_push(state: &Arc<AppState>, job: &Job, req: SendRequest) -> Se
         None => None,
     };
     if web_or_fcm.is_none() && apns.is_none() {
-        return Err(ProviderError::permanent(
-            "none",
-            "push connector not configured",
-        ));
+        return ios_result.unwrap_or_else(|| {
+            Err(ProviderError::permanent(
+                "none",
+                "push connector not configured",
+            ))
+        });
     }
 
-    let mut accepted: Option<Delivery> = None;
-    let mut last_error: Option<ProviderError> = None;
+    let (mut accepted, mut last_error) = match ios_result {
+        Some(Ok(delivery)) => (Some(delivery), None),
+        Some(Err(err)) => (None, Some(err)),
+        None => (None, None),
+    };
     for token in tokens {
         let mut push_req = req.clone();
         let is_apns = token.platform.eq_ignore_ascii_case("apns");
