@@ -955,7 +955,7 @@ pub async fn list_jobs(state: &Arc<AppState>, filter: &JobFilter) -> Result<Vec<
         r#"
         SELECT id, project_id, channel, status, recipient, priority, attempts, max_attempts,
                provider, provider_message_id, scheduled_at, sent_at, next_retry_at, created_at, error,
-               payload->>'subject' AS subject, topic
+               payload->>'subject' AS subject, (payload->>'redacted_at')::timestamptz AS content_redacted_at, topic
         FROM jobs
         WHERE created_at >= $1
           AND ($2::text IS NULL OR project_id = $2)
@@ -986,6 +986,7 @@ pub async fn list_jobs(state: &Arc<AppState>, filter: &JobFilter) -> Result<Vec<
                 "status": r.get::<String, _>("status"),
                 "recipient": crate::pii::mask_recipient(r.get::<String, _>("channel").as_str(), &r.get::<String, _>("recipient")),
                 "subject": r.get::<Option<String>, _>("subject"),
+                "content_redacted_at": r.get::<Option<DateTime<Utc>>, _>("content_redacted_at"),
                 "topic": r.get::<Option<String>, _>("topic"),
                 "priority": r.get::<i16, _>("priority"),
                 "attempts": r.get::<i32, _>("attempts"),
@@ -1019,13 +1020,15 @@ pub async fn get_job(state: &Arc<AppState>, job_id: Uuid) -> Result<Value> {
     .fetch_all(&state.pool)
     .await?;
     let channel: String = row.get("channel");
+    let payload: Value = row.get("payload");
     Ok(json!({
         "id": row.get::<Uuid, _>("id"),
         "project_id": row.get::<String, _>("project_id"),
         "channel": channel,
         "status": row.get::<String, _>("status"),
         "recipient": crate::pii::mask_recipient(&channel, &row.get::<String, _>("recipient")),
-        "subject": row.get::<Value, _>("payload").get("subject").cloned(),
+        "subject": payload.get("subject").cloned(),
+        "content_redacted_at": crate::redaction::redacted_at(&payload),
         "priority": row.get::<i16, _>("priority"),
         "attempts": row.get::<i32, _>("attempts"),
         "max_attempts": row.get::<i32, _>("max_attempts"),
@@ -1125,10 +1128,13 @@ pub async fn list_projects(state: &Arc<AppState>) -> Result<Vec<Value>> {
 /// budget. The error history is kept on the row. `project_id` scopes the
 /// operation when the caller holds a project key; admins pass `None`.
 pub async fn retry_job(
-    state: &Arc<AppState>,
+    pool: &sqlx::PgPool,
     job_id: Uuid,
     project_id: Option<&str>,
 ) -> Result<Value> {
+    // A job whose content was redacted (src/redaction.rs) cannot be re-sent:
+    // the worker would render an empty message. The guard is in the same
+    // statement as the state check, so the hourly sweep cannot slip between.
     let row = sqlx::query(
         r#"
         UPDATE jobs
@@ -1136,22 +1142,39 @@ pub async fn retry_job(
             error = COALESCE(error, '') || ' [retried manually]'
         WHERE id = $1
           AND status IN ('failed', 'cancelled')
+          AND NOT (payload ? 'redacted_at')
           AND ($2::text IS NULL OR project_id = $2)
         RETURNING id, project_id, channel, status
         "#,
     )
     .bind(job_id)
     .bind(project_id)
-    .fetch_optional(&state.pool)
+    .fetch_optional(pool)
     .await?;
-    match row {
-        Some(r) => Ok(json!({
+    if let Some(r) = row {
+        return Ok(json!({
             "id": r.get::<Uuid, _>("id"),
             "project_id": r.get::<String, _>("project_id"),
             "channel": r.get::<String, _>("channel"),
             "status": r.get::<String, _>("status"),
-        })),
-        None => Err(anyhow!(
+        }));
+    }
+    let refused: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT status, payload->>'redacted_at' FROM jobs
+         WHERE id = $1 AND ($2::text IS NULL OR project_id = $2)",
+    )
+    .bind(job_id)
+    .bind(project_id)
+    .fetch_optional(pool)
+    .await?;
+    match refused {
+        Some((status, Some(redacted_at))) if status == "failed" || status == "cancelled" => {
+            Err(anyhow!(
+                "job {job_id} cannot be retried: its content was redacted on {redacted_at}, {} days after its last attempt; send the message again",
+                crate::redaction::RETRY_WINDOW.num_days()
+            ))
+        }
+        _ => Err(anyhow!(
             "job {job_id} not found, not yours, or not in a retryable state (failed, cancelled)"
         )),
     }

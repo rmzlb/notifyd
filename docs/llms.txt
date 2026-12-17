@@ -59,7 +59,9 @@ is refused at enqueue. If no job was created because of that: 422 {"error": "cha
 tells which channels the project lists and this instance can deliver.
 
 Job lifecycle (GET /v1/jobs/:id): pending -> processing -> sent | retry | failed.
-- provider accepted: sent, provider + provider_message_id stored
+- provider accepted: sent, provider + provider_message_id stored; the message content (subject, body, body_html, vars,
+  url, attachments) is dropped from the job in the same write (content_redacted_at); cc, reply_to and tags stay.
+  failed/cancelled jobs keep their content 7 days after the last attempt (manual retry), then it is dropped too.
 - 429 / 5xx / network with EMAIL_FALLBACK_PROVIDER: sent through the fallback immediately, primary rests EMAIL_FAILOVER_COOLDOWN_SECS (60)
 - 429: retry WITHOUT consuming an attempt; the whole channel pauses for Retry-After (priorities order the resume, they do not bypass the pause)
 - 5xx / timeout / network: retry with backoff 30s, 2min, 10min, 30min, 2h (+-20% jitter), failed after max_attempts (5)
@@ -165,7 +167,10 @@ unknown = 401, another subscriber = 403. Reconnect with a fresh ticket. `?token=
 GET /v1/jobs/:id — Get job status
 Response: {"id", "status", "channel", "subscriber_id", "recipient", "template_id", "topic", "priority", "attempts", "max_attempts",
            "provider", "provider_message_id", "scheduled_at", "created_at", "sent_at", "delivered_at", "bounced_at",
-           "opened_at", "clicked_at", "error", "provider_events": [{"provider", "type", "occurred_at", ...}]}
+           "opened_at", "clicked_at", "error", "email_envelope", "content_redacted_at",
+           "provider_events": [{"provider", "type", "occurred_at", ...}]}
+Never returns the message content. content_redacted_at: when the content left the job (at send; 7 days after the
+last attempt for failed/cancelled jobs); null while the job still holds it.
 
 Status values: pending, processing, sent, failed, cancelled, retry
 
@@ -440,6 +445,7 @@ Metrics: GET /v1/metrics (JSON) and GET /v1/metrics/prometheus (text), admin key
 OPERATOR SURFACE (admin key):
 GET /v1/admin/digest?window=1h|6h|24h|7d|30d&format=json|markdown -> findings (critical/warning/info + action), queue, outcomes, failures, retries, latency, deliverability, projects
 GET /v1/admin/jobs?project_id&status&channel&recipient&since&limit ; POST /v1/admin/jobs/:id/retry ; POST /v1/admin/jobs/:id/cancel
+(retry: failed/cancelled jobs within 7 days of their last attempt; later the content is gone -> 409, send the message again)
 PATCH /v1/admin/projects/:id {name?, channels?, from_email?, from_name?, rate_limit_per_min?}
 GET|POST /v1/admin/suppressions ; DELETE /v1/admin/suppressions/:id ; project-scoped: POST /v1/jobs/:id/retry, POST /v1/suppressions {email}
 GET /v1/admin/metrics/templates?window&bucket=1h|1d&project_id -> funnel per template (sent, failed, delivered, bounced, complained, opened, clicked)

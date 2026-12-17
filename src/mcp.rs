@@ -349,7 +349,7 @@ pub async fn call_tool(state: &Arc<AppState>, name: &str, args: &Value) -> Value
         },
         "retry_job" => match arg_uuid(args, "id") {
             Err(e) => Err(e),
-            Ok(id) => ops::retry_job(state, id, None)
+            Ok(id) => ops::retry_job(&state.pool, id, None)
                 .await
                 .map(|v| (format!("Job {} re-queued.", id), Some(v)))
                 .map_err(|e| e.to_string()),
