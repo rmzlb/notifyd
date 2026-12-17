@@ -113,6 +113,20 @@ scheduled → cancelled ✓
 processing → (cannot cancel, already being sent)
 ```
 
+### Retention
+
+A job row carries the message (subject, body, HTML, template variables,
+links, attachments) only while the worker may still send it. The write that
+records a send (`sent`, including opt-out skips) replaces the payload with
+what is read afterwards: `cc` and `reply_to` (the envelope shown by
+`GET /v1/jobs/:id`), `tags` (template metrics), plus `redacted_at` and
+`content_bytes`. `failed` and `cancelled` jobs keep their content 7 days
+after their last attempt so an operator can retry them; the hourly cleanup
+then redacts them and a retry is refused. The rule lives in one place, the
+SQL functions of migration 025 (`src/redaction.rs`), which the migration
+also applied to the rows that existed. Rows themselves are deleted after
+7 days (`sent`, `cancelled`) or 30 days (`failed`, bounced SMS).
+
 ---
 
 ## SSE Broadcasting

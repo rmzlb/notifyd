@@ -145,6 +145,7 @@ pub async fn get_job(
         "clicked_at": delivery.3,
         "provider_events": provider_events,
         "email_envelope": envelope,
+        "content_redacted_at": crate::redaction::redacted_at(&job.payload),
         "error": job.error,
     })))
 }

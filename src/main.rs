@@ -15,6 +15,7 @@ mod middleware;
 mod ops;
 mod pacing;
 mod pii;
+mod redaction;
 mod segments;
 mod send_window;
 mod sms_status;

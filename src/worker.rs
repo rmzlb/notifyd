@@ -268,25 +268,9 @@ async fn finalize_sent_batch(
     if sent.is_empty() {
         return;
     }
-    let ids: Vec<uuid::Uuid> = sent.iter().map(|(j, _)| j.id).collect();
-    let providers: Vec<String> = sent.iter().map(|(_, d)| d.provider.to_string()).collect();
-    let message_ids: Vec<Option<String>> = sent
-        .iter()
-        .map(|(_, d)| d.provider_message_id.clone())
-        .collect();
-    let updated = sqlx::query(
-        r#"
-        UPDATE jobs SET status='sent', sent_at=now(), error=NULL, provider=r.provider, provider_message_id=r.mid
-        FROM unnest($1::uuid[], $2::text[], $3::text[]) AS r(id, provider, mid)
-        WHERE jobs.id = r.id
-        "#,
-    )
-    .bind(&ids)
-    .bind(&providers)
-    .bind(&message_ids)
-    .execute(&state.pool)
-    .await;
-    if let Err(e) = updated {
+    let accepted: Vec<(uuid::Uuid, Delivery)> =
+        sent.iter().map(|(j, d)| (j.id, d.clone())).collect();
+    if let Err(e) = mark_sent_batch(&state.pool, &accepted).await {
         warn!("batch sent update failed ({}), marking jobs one by one", e);
         for (job, delivery) in sent {
             finalize_job_result(state, job, Ok(delivery.clone())).await;
@@ -412,18 +396,54 @@ fn jitter_fraction() -> f64 {
 }
 
 async fn finalize_skipped(state: &Arc<AppState>, job: &Job) {
-    if let Err(e) = sqlx::query(
-        "UPDATE jobs SET status='sent', sent_at=now(), error=NULL, provider='skipped' WHERE id=$1",
-    )
-    .bind(job.id)
-    .execute(&state.pool)
-    .await
-    {
+    if let Err(e) = mark_skipped(&state.pool, job.id).await {
         error!("Failed to mark job {} as skipped: {}", job.id, e);
         return;
     }
     metrics::record_outcome(&job.channel, "skipped", "skipped");
     fire_terminal_webhooks(state, job, "sent");
+}
+
+/// Skipped on an opt-out: terminal, recorded as `sent` by `skipped`, and
+/// the content leaves the payload like after a send.
+pub(crate) async fn mark_skipped(pool: &sqlx::PgPool, job_id: uuid::Uuid) -> Result<()> {
+    sqlx::query(
+        "UPDATE jobs SET status='sent', sent_at=now(), error=NULL, provider='skipped',
+             payload = redact_job_payload(payload)
+         WHERE id=$1",
+    )
+    .bind(job_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// One UPDATE for a chunk of accepted e-mails (the batch path); same
+/// redaction as [`mark_sent`].
+pub(crate) async fn mark_sent_batch(
+    pool: &sqlx::PgPool,
+    sent: &[(uuid::Uuid, Delivery)],
+) -> Result<()> {
+    let ids: Vec<uuid::Uuid> = sent.iter().map(|(id, _)| *id).collect();
+    let providers: Vec<String> = sent.iter().map(|(_, d)| d.provider.to_string()).collect();
+    let message_ids: Vec<Option<String>> = sent
+        .iter()
+        .map(|(_, d)| d.provider_message_id.clone())
+        .collect();
+    sqlx::query(
+        r#"
+        UPDATE jobs SET status='sent', sent_at=now(), error=NULL, provider=r.provider, provider_message_id=r.mid,
+                        payload = redact_job_payload(payload)
+        FROM unnest($1::uuid[], $2::text[], $3::text[]) AS r(id, provider, mid)
+        WHERE jobs.id = r.id
+        "#,
+    )
+    .bind(&ids)
+    .bind(&providers)
+    .bind(&message_ids)
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 /// Move the job to its next state from the provider's answer:
@@ -547,6 +567,9 @@ async fn finalize_job_result(state: &Arc<AppState>, job: &Job, result: SendResul
 /// first and bounced the job (twilio_status.rs): that bounce stays. A bounce
 /// of another message, from an earlier attempt Twilio took after all, is
 /// cleared: the job now stands for the message just sent.
+///
+/// The same write drops the message content from the payload (migration
+/// 025, src/redaction.rs): nothing reads it after the provider has it.
 pub(crate) async fn mark_sent(
     pool: &sqlx::PgPool,
     job_id: uuid::Uuid,
@@ -557,7 +580,8 @@ pub(crate) async fn mark_sent(
              status = CASE WHEN status = 'bounced' AND provider_message_id = $3 THEN 'bounced' ELSE 'sent' END,
              error = CASE WHEN status = 'bounced' AND provider_message_id = $3 THEN error END,
              bounced_at = CASE WHEN status = 'bounced' AND provider_message_id = $3 THEN bounced_at END,
-             sent_at = now(), provider = $2, provider_message_id = $3
+             sent_at = now(), provider = $2, provider_message_id = $3,
+             payload = redact_job_payload(payload)
          WHERE id = $1",
     )
     .bind(job_id)
@@ -1032,8 +1056,14 @@ async fn requeue_stuck_jobs(state: &Arc<AppState>) -> Result<()> {
     Ok(())
 }
 
-/// Cleanup old jobs periodically
+/// Hourly: drop the content of failed and cancelled jobs past their retry
+/// window (and of any sent job left unredacted), then delete old rows.
 async fn cleanup_old_jobs(state: &Arc<AppState>) -> Result<()> {
+    let redacted = crate::redaction::redact_final_jobs(&state.pool).await?;
+    if redacted > 0 {
+        info!("Job cleanup: content redacted on {} final job(s)", redacted);
+    }
+
     let sent_deleted = sqlx::query(
         "DELETE FROM jobs WHERE status IN ('sent', 'cancelled') AND created_at < now() - interval '7 days'"
     )
