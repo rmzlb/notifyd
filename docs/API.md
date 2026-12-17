@@ -244,6 +244,7 @@ provider's status callbacks (see SMS Delivery Status below); SMS jobs list no
     "cc": ["orders@example.com"],
     "reply_to": "orders@example.com"
   },
+  "content_redacted_at": "2026-08-14T08:16:10Z",
   "provider_events": [
     {
       "provider": "resend",
@@ -285,6 +286,15 @@ status callbacks for SMS (SMS Delivery Status).
 handoff. It lets clients distinguish a recipient still awaiting an event from
 an address that was never included in the accepted send. It is `null` for
 non-email jobs.
+
+**Message content is not kept.** notifyd stores the subject, body, HTML,
+template variables, links and attachments of a message only until it no
+longer needs them: the write that marks a job `sent` (or skipped) drops them
+from the job, keeping the envelope (`cc`, `reply_to`), the `tags`, and
+`content_redacted_at`. A `failed` or `cancelled` job keeps its content for
+**7 days after its last attempt**, so it can be retried; then the hourly
+cleanup drops it as well. No endpoint ever returns the content: a client
+that needs the text of a message keeps its own copy.
 
 **curl example:**
 
@@ -612,7 +622,7 @@ table, `/v1/metrics*` and `GET /v1/admin/projects`.
 | `GET /v1/admin/digest?window=24h&format=json\|markdown` | Findings ranked by severity with the action to take, queue, outcomes, failure reasons, retries waiting, latency, deliverability, projects. `window`: 1h, 6h, 24h, 7d, 30d. |
 | `GET /v1/admin/metrics/templates?window=7d&bucket=1d&project_id=` | Delivery funnel per template and time bucket: sent, failed, delivered, bounced, complained, opened, clicked. Template = `template_id`, else `template` tag, else `category` tag, else `untemplated`. |
 | `GET /v1/admin/jobs?project_id=&status=&channel=&recipient=&since=&limit=` | Search jobs across projects (recipients masked, default last 7 days, 50 rows, max 500). |
-| `POST /v1/admin/jobs/:id/retry` | Re-queue a `failed`/`cancelled` job with a fresh attempt budget. |
+| `POST /v1/admin/jobs/:id/retry` | Re-queue a `failed`/`cancelled` job with a fresh attempt budget. Possible within 7 days of the last attempt; after that the job's content is gone and the call answers `409` (`content_redacted_at` on the job): send the message again. |
 | `POST /v1/admin/jobs/:id/cancel` | Cancel a `pending`/`retry` job. |
 | `PATCH /v1/admin/projects/:id` | `{ name?, channels?, from_email?, from_name?, rate_limit_per_min?, send_window? }` — keys untouched; empty `from_email` clears it; `send_window` (object or `null`) is the project's daily window for bulk email. |
 | `GET /v1/admin/suppressions?project_id=&limit=` | Active suppressions, masked. |

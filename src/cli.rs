@@ -374,6 +374,7 @@ fn print_job(v: &Value) {
         "opened_at",
         "clicked_at",
         "bounced_at",
+        "content_redacted_at",
         "error",
     ] {
         if let Some(val) = v.get(key) {

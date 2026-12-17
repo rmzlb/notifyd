@@ -171,7 +171,7 @@ pub async fn admin_retry_job(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     require_admin(&headers)?;
-    let job = ops::retry_job(&state, id, None).await.map_err(|e| {
+    let job = ops::retry_job(&state.pool, id, None).await.map_err(|e| {
         (
             StatusCode::CONFLICT,
             Json(json!({ "error": e.to_string() })),
@@ -203,7 +203,7 @@ pub async fn project_retry_job(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let project = extract_project(&state, &headers).await?;
-    let job = ops::retry_job(&state, id, Some(&project.id))
+    let job = ops::retry_job(&state.pool, id, Some(&project.id))
         .await
         .map_err(|e| {
             (
