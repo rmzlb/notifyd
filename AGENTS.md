@@ -7,7 +7,7 @@ Self-hosted notification server: email, SMS, RCS, WhatsApp, push (APNs, Web Push
 - Rust 2021 (`Cargo.toml` version `0.6.0`), axum 0.8, tokio, sqlx 0.9 (Postgres, raw queries with bind params, no ORM), reqwest 0.13 (rustls), lettre (SMTP), jsonwebtoken, prometheus. No `unsafe`.
 - `src/api/` routes; `src/connectors/` one module per provider (email resend / cloudflare / smtp / agentmail / log, sms, rcs, whatsapp, push, apns, chat, in_app); `src/worker.rs` claims jobs by priority with `FOR UPDATE SKIP LOCKED`; `src/pacing.rs`, `src/failover.rs`, `src/ops.rs` (digest), `src/mcp.rs`, `src/sse.rs` (Postgres `NOTIFY` fan-out), `src/send_window.rs`, `src/unsubscribe.rs`, `src/redaction.rs`, `src/pii.rs`, `src/cli.rs`.
 - `migrations/*.sql` embedded with `sqlx::migrate!` and applied at start-up (`build.rs` re-runs on a new file).
-- Clients: `sdk/` (TypeScript, built to `sdk/dist`, committed), `clients/python/`; `skills/` (Agent Skills operate / integrate / deploy); `server.json` (MCP registry); `flake.nix` (package, devShell, NixOS module); `dist-workspace.toml` (cargo-dist release binaries, Homebrew tap).
+- Clients: `sdk/` (TypeScript, built to `sdk/dist`, committed), `clients/python/`; `skills/` (Agent Skills operate / integrate / deploy); `server.json` (MCP registry); `flake.nix` (package, devShell, NixOS module); `dist-workspace.toml` (cargo-dist).
 - Config: environment variables first (`src/config.rs` `from_env`); a `notifyd.toml` (`NOTIFYD_CONFIG`, default `./notifyd.toml`) is read instead when the file exists. Required: `DATABASE_URL`, `JWT_SECRET`, `ADMIN_API_KEY`; then one provider. Every variable: `docker-compose.yml`, `docs/CONNECTORS.md`, `notifyd.toml.example`.
 
 ## Commands
@@ -23,11 +23,11 @@ cd clients/python && uv venv && uv pip install -e . pytest pytest-asyncio && .ve
 notifyd digest | jobs | job <id> | retry <id> | cancel <id> | send-test   # operator CLI, src/cli.rs
 ```
 
-No linter or formatter gate is configured in the repo (no `rustfmt.toml`, `clippy.toml`, hooks or lint step in CI); the devShell ships `rustfmt` and `clippy`.
+No lint or format gate exists (no `rustfmt.toml`, `clippy.toml`, hooks or CI lint step); the devShell ships `rustfmt` and `clippy`.
 
 ## Deploy and release
 
-- **Every push to `main` is a production deployment.** Each company has its own instance, built by its Dokploy from this repository's `docker-compose.yml` on autodeploy of `main` (inventory and runbook: `docs/DEPLOYMENTS.md`; one instance pins a GHCR image tag instead and does not follow `main`). Accumulate a complete change, run `cargo test` and `docker build .` locally, push `main` once.
+- **Every push to `main` is a production deployment.** Each company has its own instance, built by its Dokploy from this repository's `docker-compose.yml` on autodeploy of `main` (inventory and runbook: `docs/DEPLOYMENTS.md`; two instances do not follow `main`: an image-pinned one and the sqare + HelmAI one, `docs/agents/pitfalls.md`). Accumulate a complete change, run `cargo test` and `docker build .` locally, push `main` once.
 - GitHub Actions (`.github/workflows/`): `ci.yml` runs `cargo test --locked` against Postgres 16 on PRs and pushes to `main` (docs-only paths skipped), builds the image on PRs only, builds both clients and fails when `sdk/dist` is stale. `image.yml` publishes `ghcr.io/rmzlb/notifyd` (amd64 + arm64) on a `v*` tag; `release.yml` (cargo-dist) makes the GitHub Release, installers and Homebrew formula on a version tag; `publish-clients.yml` publishes npm and PyPI on a `clients-vX.Y.Z` tag (OIDC trusted publishing, versions of `package.json` and `clients/python/pyproject.toml` must match); `mcp-registry.yml` is manual, after the image is public.
 - `/v1/health` exposes `version`, `commit` and `built_at_epoch` (`build.rs`: `GIT_COMMIT_SHA` or `git rev-parse`) to compare deployed instances. Bump `Cargo.toml` when the API contract changes.
 - Pins (Rust and Alpine images by digest in the `Dockerfile`) move on purpose, together with `Cargo.lock`.
@@ -60,8 +60,10 @@ No linter or formatter gate is configured in the repo (no `rustfmt.toml`, `clipp
 ## Read before touching
 
 - Deployments, inventory, instance creation, N-instance rules: `docs/DEPLOYMENTS.md`.
-- Queue, retries, SSE tickets, workflow engine, key rotation: `docs/ARCHITECTURE.md`; the write-up `docs/articles/postgres-queue-what-skip-locked-does-not-give-you.md`.
+- Queue, retries, SSE tickets, workflow engine, key rotation: `docs/ARCHITECTURE.md`.
 - Providers and their variables, switching provider, delivery callbacks: `docs/CONNECTORS.md`.
 - Digest, MCP tools, read-only key, operating runbook: `docs/AGENT.md`, `skills/notifyd-operate/SKILL.md`.
 - Endpoints: `docs/API.md`; plain-text contract for agents: `docs/llms.txt`.
-- Original design and non-goals of v1: `SPEC.md` (historical; the code and `docs/` win where they differ).
+- `SPEC.md` is the historical v1 design; the code and `docs/` win where they differ.
+- Product and technical decisions, dated with their reason: `docs/decisions.md`. Read the relevant section before changing a behaviour; every new decision by rmzlb is added there in the same change.
+- Pitfalls a reader of the code cannot see (deploy, clients, providers): `docs/agents/pitfalls.md`.
