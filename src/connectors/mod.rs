@@ -197,6 +197,10 @@ pub struct ProviderError {
     /// endpoint): the worker drops it. A permanent error without this flag
     /// is a payload or configuration problem and keeps the recipient.
     pub dead_recipient: bool,
+    /// The provider refuses the account (credit, limit, key) or has no route,
+    /// not the message: retrying there gives the same answer, another
+    /// provider can take it.
+    pub other_provider: bool,
 }
 
 impl ProviderError {
@@ -206,6 +210,7 @@ impl ProviderError {
             kind: ProviderErrorKind::Permanent,
             message: message.into(),
             dead_recipient: false,
+            other_provider: false,
         }
     }
 
@@ -215,6 +220,7 @@ impl ProviderError {
             kind: ProviderErrorKind::Transient,
             message: message.into(),
             dead_recipient: false,
+            other_provider: false,
         }
     }
 
@@ -228,6 +234,7 @@ impl ProviderError {
             kind: ProviderErrorKind::RateLimited { retry_after },
             message: message.into(),
             dead_recipient: false,
+            other_provider: false,
         }
     }
 
@@ -238,6 +245,15 @@ impl ProviderError {
             kind: ProviderErrorKind::Permanent,
             message: message.into(),
             dead_recipient: true,
+            other_provider: false,
+        }
+    }
+
+    /// Permanent error that another provider may not give.
+    pub fn other_provider(provider: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            other_provider: true,
+            ..Self::permanent(provider, message)
         }
     }
 
@@ -247,6 +263,7 @@ impl ProviderError {
             kind: ProviderErrorKind::Suppressed,
             message: reason.into(),
             dead_recipient: false,
+            other_provider: false,
         }
     }
 

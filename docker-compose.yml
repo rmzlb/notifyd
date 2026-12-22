@@ -57,6 +57,9 @@ services:
       # SMS connector (SMS_PROVIDER: telnyx | twilio | smsmode), RCS (smsmode) + WhatsApp (Telnyx)
       SMS_PROVIDER: ${SMS_PROVIDER:-}
       SMS_FROM: ${SMS_FROM:-}
+      # Second provider for the SMS the primary cannot take, with its own sender.
+      SMS_FALLBACK_PROVIDER: ${SMS_FALLBACK_PROVIDER:-}
+      SMS_FALLBACK_FROM: ${SMS_FALLBACK_FROM:-}
       RCS_PROVIDER: ${RCS_PROVIDER:-}
       RCS_FROM: ${RCS_FROM:-}
       SMSMODE_RCS_API_KEY: ${SMSMODE_RCS_API_KEY:-}

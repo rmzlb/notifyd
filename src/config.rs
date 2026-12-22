@@ -140,6 +140,12 @@ pub struct ConnectorsConfig {
     #[serde(default)]
     pub email_fallback: Option<EmailConfig>,
     pub sms: Option<SmsConfig>,
+    /// Second SMS provider: a message the primary cannot take (outage, 429,
+    /// credit or limit reached, key refused, no route) leaves through it in
+    /// the same worker tick. `from` is the sender it uses when the message
+    /// names none: senders are the provider's own.
+    #[serde(default)]
+    pub sms_fallback: Option<SmsConfig>,
     #[serde(default)]
     pub rcs: Option<RcsConfig>,
     #[serde(default)]
@@ -285,8 +291,30 @@ impl SmsConfig {
     /// `SMSMODE_WEBHOOK_SECRET`, and the Twilio variables while Twilio still
     /// reports on earlier messages). All need `SMS_FROM`.
     pub fn from_env() -> Option<Self> {
-        let provider = env_non_empty("SMS_PROVIDER")?;
-        let from = env_non_empty("SMS_FROM")?;
+        Self::for_provider(env_non_empty("SMS_PROVIDER")?, env_non_empty("SMS_FROM")?)
+    }
+
+    /// `SMS_FALLBACK_PROVIDER` with `SMS_FALLBACK_FROM`; the credentials come
+    /// from the same variables as if it were primary. Incomplete, it stops the
+    /// start: a fallback nobody has is found out on the day it is needed.
+    pub fn fallback_from_env() -> anyhow::Result<Option<Self>> {
+        let Some(provider) = env_non_empty("SMS_FALLBACK_PROVIDER") else {
+            return Ok(None);
+        };
+        let from = required(
+            "SMS_FALLBACK_FROM",
+            &format!("SMS_FALLBACK_PROVIDER={provider}"),
+        )?;
+        Self::for_provider(provider.clone(), from)
+            .map(Some)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "SMS_FALLBACK_PROVIDER={provider}: unknown provider or missing credentials"
+                )
+            })
+    }
+
+    fn for_provider(provider: String, from: String) -> Option<Self> {
         match provider.as_str() {
             "telnyx" => Some(Self {
                 provider,
@@ -713,6 +741,9 @@ impl Config {
         if config.connectors.sms.is_none() {
             config.connectors.sms = SmsConfig::from_env();
         }
+        if config.connectors.sms_fallback.is_none() {
+            config.connectors.sms_fallback = SmsConfig::fallback_from_env()?;
+        }
         if config.connectors.rcs.is_none() {
             config.connectors.rcs = RcsConfig::from_env();
         }
@@ -771,6 +802,7 @@ impl Config {
                 email: EmailConfig::from_env()?,
                 email_fallback: EmailConfig::fallback_from_env()?,
                 sms: SmsConfig::from_env(),
+                sms_fallback: SmsConfig::fallback_from_env()?,
                 rcs: RcsConfig::from_env(),
                 whatsapp: WhatsappConfig::from_env(),
                 push: PushConfig::from_env(),

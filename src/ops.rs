@@ -55,6 +55,8 @@ pub struct InstanceInfo {
     pub uptime_seconds: u64,
     pub email_provider: Option<String>,
     pub sms_provider: Option<String>,
+    pub sms_fallback_provider: Option<String>,
+    pub sms_failovers_since_boot: u64,
     pub rcs_provider: Option<String>,
     pub whatsapp_provider: Option<String>,
     pub paused_lanes: Vec<String>,
@@ -361,6 +363,12 @@ pub async fn digest(state: &Arc<AppState>, window: Duration) -> Result<Digest> {
     .await
     .unwrap_or(0);
 
+    let sms_fallback = state
+        .config
+        .connectors
+        .sms_fallback
+        .as_ref()
+        .map(|c| c.provider.clone());
     let instance = InstanceInfo {
         version: env!("CARGO_PKG_VERSION"),
         commit: env!("NOTIFYD_GIT_COMMIT"),
@@ -378,6 +386,11 @@ pub async fn digest(state: &Arc<AppState>, window: Duration) -> Result<Digest> {
             .sms
             .as_ref()
             .map(|c| c.provider.clone()),
+        sms_fallback_provider: sms_fallback.clone(),
+        sms_failovers_since_boot: match (&state.config.connectors.sms, &sms_fallback) {
+            (Some(sms), Some(fallback)) => crate::metrics::sms_failovers(&sms.provider, fallback),
+            _ => 0,
+        },
         rcs_provider: state
             .config
             .connectors
@@ -528,6 +541,22 @@ fn compute_findings(
             action: "Nothing lost. Check the primary provider's status page; if it repeats, lower EMAIL_RATE_PER_SEC or move the primary role to the other provider.".into(),
         });
     }
+    if let (Some(fallback), 1..) = (
+        &instance.sms_fallback_provider,
+        instance.sms_failovers_since_boot,
+    ) {
+        findings.push(Finding {
+            severity: "warning",
+            message: format!(
+                "{} SMS refused by `{}` left through `{fallback}` since the start.",
+                instance.sms_failovers_since_boot,
+                instance.sms_provider.as_deref().unwrap_or("?")
+            ),
+            action:
+                "Nothing lost. Check the primary account: credit, daily and monthly limits, key."
+                    .into(),
+        });
+    }
     findings.extend(missing_public_url(instance));
     findings.extend(missing_smsmode_secret(instance));
     if instance.email_fallback_provider.is_none() && instance.email_provider.is_some() {
@@ -673,6 +702,8 @@ impl Digest {
                 uptime_seconds: 0,
                 email_provider: None,
                 sms_provider: None,
+                sms_fallback_provider: None,
+                sms_failovers_since_boot: 0,
                 rcs_provider: None,
                 whatsapp_provider: None,
                 paused_lanes: Vec::new(),
@@ -703,11 +734,16 @@ pub fn render_markdown(d: &Digest) -> String {
         d.generated_at.format("%Y-%m-%d %H:%M UTC")
     ));
     out.push_str(&format!(
-        "Instance: commit `{}`, up {}, email `{}`, sms `{}`{}, whatsapp `{}`{}\n\n",
+        "Instance: commit `{}`, up {}, email `{}`, sms `{}`{}{}, whatsapp `{}`{}\n\n",
         d.instance.commit,
         human_duration(d.instance.uptime_seconds),
         d.instance.email_provider.as_deref().unwrap_or("none"),
         d.instance.sms_provider.as_deref().unwrap_or("none"),
+        d.instance
+            .sms_fallback_provider
+            .as_deref()
+            .map(|p| format!(" (fallback `{p}`)"))
+            .unwrap_or_default(),
         d.instance
             .rcs_provider
             .as_deref()
@@ -1498,6 +1534,8 @@ mod tests {
             uptime_seconds: 10,
             email_provider: Some("log".into()),
             sms_provider: None,
+            sms_fallback_provider: None,
+            sms_failovers_since_boot: 0,
             rcs_provider: None,
             whatsapp_provider: None,
             paused_lanes: vec!["email".into()],
@@ -1563,6 +1601,8 @@ mod tests {
             uptime_seconds: 10,
             email_provider: Some("resend".into()),
             sms_provider: None,
+            sms_fallback_provider: None,
+            sms_failovers_since_boot: 0,
             rcs_provider: None,
             whatsapp_provider: None,
             paused_lanes: vec![],
@@ -1600,6 +1640,8 @@ mod tests {
                 uptime_seconds: 10,
                 email_provider: email.map(str::to_string),
                 sms_provider: sms.map(str::to_string),
+                sms_fallback_provider: None,
+                sms_failovers_since_boot: 0,
                 rcs_provider: None,
                 whatsapp_provider: None,
                 paused_lanes: vec![],
