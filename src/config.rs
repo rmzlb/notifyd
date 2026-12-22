@@ -1,3 +1,4 @@
+use crate::connectors::apns::projects::AppleProjects;
 use serde::Deserialize;
 use std::collections::HashMap;
 
@@ -139,6 +140,12 @@ pub struct ConnectorsConfig {
     #[serde(default)]
     pub email_fallback: Option<EmailConfig>,
     pub sms: Option<SmsConfig>,
+    /// Second SMS provider: a message the primary cannot take (outage, 429,
+    /// credit or limit reached, key refused, no route) leaves through it in
+    /// the same worker tick. `from` is the sender it uses when the message
+    /// names none: senders are the provider's own.
+    #[serde(default)]
+    pub sms_fallback: Option<SmsConfig>,
     #[serde(default)]
     pub rcs: Option<RcsConfig>,
     #[serde(default)]
@@ -147,12 +154,29 @@ pub struct ConnectorsConfig {
     /// Native APNs for `push_tokens.platform = 'apns'`.
     #[serde(default)]
     pub apns: Option<ApnsConfig>,
+    #[serde(default)]
+    pub apns_projects: AppleProjects,
     /// Telegram / Slack tokens for the chat channels.
     #[serde(default)]
     pub chat: ChatConfig,
 }
 
 impl ConnectorsConfig {
+    // When multiple projects share one server, only the matching project's
+    // Apple configuration can satisfy a push request.
+    pub fn project_refusal(
+        &self,
+        project: &str,
+        channel: &str,
+        sms_from: Option<&str>,
+    ) -> Option<String> {
+        use crate::connectors::Channel;
+        if Channel::from_str(channel) == Some(Channel::Push) && self.apns_projects.has(project) {
+            return None;
+        }
+        self.refusal(channel, sms_from)
+    }
+
     /// Why the worker would fail `channel` on this instance, by the rules it
     /// applies when it claims the job; `None` when it can deliver it. The API
     /// refuses at enqueue what would otherwise fail one step later. `sms_from`
@@ -267,8 +291,30 @@ impl SmsConfig {
     /// `SMSMODE_WEBHOOK_SECRET`, and the Twilio variables while Twilio still
     /// reports on earlier messages). All need `SMS_FROM`.
     pub fn from_env() -> Option<Self> {
-        let provider = env_non_empty("SMS_PROVIDER")?;
-        let from = env_non_empty("SMS_FROM")?;
+        Self::for_provider(env_non_empty("SMS_PROVIDER")?, env_non_empty("SMS_FROM")?)
+    }
+
+    /// `SMS_FALLBACK_PROVIDER` with `SMS_FALLBACK_FROM`; the credentials come
+    /// from the same variables as if it were primary. Incomplete, it stops the
+    /// start: a fallback nobody has is found out on the day it is needed.
+    pub fn fallback_from_env() -> anyhow::Result<Option<Self>> {
+        let Some(provider) = env_non_empty("SMS_FALLBACK_PROVIDER") else {
+            return Ok(None);
+        };
+        let from = required(
+            "SMS_FALLBACK_FROM",
+            &format!("SMS_FALLBACK_PROVIDER={provider}"),
+        )?;
+        Self::for_provider(provider.clone(), from)
+            .map(Some)
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "SMS_FALLBACK_PROVIDER={provider}: unknown provider or missing credentials"
+                )
+            })
+    }
+
+    fn for_provider(provider: String, from: String) -> Option<Self> {
         match provider.as_str() {
             "telnyx" => Some(Self {
                 provider,
@@ -667,6 +713,13 @@ fn generate_ephemeral_jwt_secret() -> String {
 }
 
 impl Config {
+    fn validate_apple_settings(self) -> anyhow::Result<Self> {
+        if self.connectors.apns.is_some() && !self.connectors.apns_projects.is_empty() {
+            anyhow::bail!("Use project-specific APNs settings or a legacy APNs topic, never both");
+        }
+        Ok(self)
+    }
+
     pub fn from_file(path: &str) -> anyhow::Result<Self> {
         let content = std::fs::read_to_string(path)?;
         let mut config: Config = toml::from_str(&content)?;
@@ -675,6 +728,9 @@ impl Config {
         {
             config.server.jwt_secret =
                 env_non_empty("JWT_SECRET").unwrap_or_else(generate_ephemeral_jwt_secret);
+        }
+        if config.connectors.apns_projects.is_empty() {
+            config.connectors.apns_projects = AppleProjects::from_env()?;
         }
         if config.connectors.push.is_none() {
             config.connectors.push = PushConfig::from_env();
@@ -685,10 +741,13 @@ impl Config {
         if config.connectors.sms.is_none() {
             config.connectors.sms = SmsConfig::from_env();
         }
+        if config.connectors.sms_fallback.is_none() {
+            config.connectors.sms_fallback = SmsConfig::fallback_from_env()?;
+        }
         if config.connectors.rcs.is_none() {
             config.connectors.rcs = RcsConfig::from_env();
         }
-        Ok(config)
+        config.validate_apple_settings()
     }
 
     pub fn from_env() -> anyhow::Result<Self> {
@@ -743,15 +802,17 @@ impl Config {
                 email: EmailConfig::from_env()?,
                 email_fallback: EmailConfig::fallback_from_env()?,
                 sms: SmsConfig::from_env(),
+                sms_fallback: SmsConfig::fallback_from_env()?,
                 rcs: RcsConfig::from_env(),
                 whatsapp: WhatsappConfig::from_env(),
                 push: PushConfig::from_env(),
                 apns: ApnsConfig::from_env().map_err(anyhow::Error::msg)?,
+                apns_projects: AppleProjects::from_env()?,
                 chat: ChatConfig::from_env(),
             },
             projects: HashMap::new(),
         };
-        Ok(config)
+        config.validate_apple_settings()
     }
 }
 

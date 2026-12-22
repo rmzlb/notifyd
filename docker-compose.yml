@@ -57,6 +57,9 @@ services:
       # SMS connector (SMS_PROVIDER: telnyx | twilio | smsmode), RCS (smsmode) + WhatsApp (Telnyx)
       SMS_PROVIDER: ${SMS_PROVIDER:-}
       SMS_FROM: ${SMS_FROM:-}
+      # Second provider for the SMS the primary cannot take, with its own sender.
+      SMS_FALLBACK_PROVIDER: ${SMS_FALLBACK_PROVIDER:-}
+      SMS_FALLBACK_FROM: ${SMS_FALLBACK_FROM:-}
       RCS_PROVIDER: ${RCS_PROVIDER:-}
       RCS_FROM: ${RCS_FROM:-}
       SMSMODE_RCS_API_KEY: ${SMSMODE_RCS_API_KEY:-}
@@ -95,6 +98,8 @@ services:
       DIGEST_NOTIFY_EVERY: ${DIGEST_NOTIFY_EVERY:-1d}
       DIGEST_NOTIFY_LEVEL: ${DIGEST_NOTIFY_LEVEL:-warning}
       # APNs (iOS): all four or none. APNS_PRIVATE_KEY = contents of the .p8.
+      # Shared service: project-specific applications instead of the single legacy topic.
+      APNS_PROJECTS_JSON: ${APNS_PROJECTS_JSON:-}
       APNS_KEY_ID: ${APNS_KEY_ID:-}
       APNS_TEAM_ID: ${APNS_TEAM_ID:-}
       APNS_PRIVATE_KEY: ${APNS_PRIVATE_KEY:-}

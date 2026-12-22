@@ -1,3 +1,5 @@
+mod ios;
+
 use crate::{
     connectors::{
         email::create_email_connector, in_app::InAppConnector, sms::SmsConnector, Channel,
@@ -314,8 +316,44 @@ fn email_connectors(
 fn should_fail_over(result: &SendResult) -> bool {
     matches!(
         result,
-        Err(e) if matches!(e.kind, ProviderErrorKind::Transient | ProviderErrorKind::RateLimited { .. })
+        Err(e) if e.other_provider
+            || matches!(e.kind, ProviderErrorKind::Transient | ProviderErrorKind::RateLimited { .. })
     )
+}
+
+/// One SMS through `primary`, else through `fallback` when the primary cannot
+/// take it. No breaker: SMS leave one by one, and asking the primary again
+/// costs one request. With both refusing, the fallback's answer decides.
+async fn send_sms(
+    primary: &dyn Connector,
+    fallback: Option<&dyn Connector>,
+    req: &SendRequest,
+) -> SendResult {
+    let first = timed_send(primary, req).await;
+    let (Some(fallback), Err(why)) = (fallback.filter(|_| should_fail_over(&first)), &first) else {
+        return first;
+    };
+    warn!(
+        "SMS failover: refused by {} ({}), sending through {}",
+        primary.provider(),
+        why.kind_label(),
+        fallback.provider()
+    );
+    let second = timed_send(fallback, req).await;
+    let outcome = if second.is_ok() { "sent" } else { "failed" };
+    metrics::record_sms_failover(primary.provider(), fallback.provider(), outcome);
+    second
+}
+
+async fn timed_send(connector: &dyn Connector, req: &SendRequest) -> SendResult {
+    let started = Instant::now();
+    let result = connector.send(req).await;
+    metrics::observe_latency(
+        connector.channel().as_str(),
+        connector.provider(),
+        started.elapsed().as_secs_f64(),
+    );
+    result
 }
 
 /// Re-send through `fallback` every request the primary refused for a
@@ -1217,7 +1255,19 @@ async fn dispatch_job(state: &Arc<AppState>, job: &Job) -> SendResult {
                 state.config.connectors.sms.as_ref().ok_or_else(|| {
                     ProviderError::permanent("none", "SMS connector not configured")
                 })?;
-            Box::new(SmsConnector::new(config.clone()))
+            let fallback = state
+                .config
+                .connectors
+                .sms_fallback
+                .clone()
+                .map(SmsConnector::new);
+            state.pacer.acquire("sms").await;
+            return send_sms(
+                &SmsConnector::new(config.clone()),
+                fallback.as_ref().map(|c| c as &dyn Connector),
+                &req,
+            )
+            .await;
         }
         Some(Channel::Rcs) => {
             let config =
@@ -1261,7 +1311,11 @@ async fn dispatch_job(state: &Arc<AppState>, job: &Job) -> SendResult {
 /// Push fans out to every registered token of the subscriber. The job is
 /// accepted when at least one token accepted it; a token that the push
 /// service rejects permanently is dropped so it stops failing every send.
-async fn dispatch_push(state: &Arc<AppState>, job: &Job, req: SendRequest) -> SendResult {
+pub(crate) async fn dispatch_push(
+    state: &Arc<AppState>,
+    job: &Job,
+    req: SendRequest,
+) -> SendResult {
     let Some(sub_id) = &job.subscriber_id else {
         return Err(ProviderError::permanent(
             "web-push",
@@ -1282,12 +1336,9 @@ async fn dispatch_push(state: &Arc<AppState>, job: &Job, req: SendRequest) -> Se
     .await
     .map_err(|e| ProviderError::transient("database", e.to_string()))?;
 
+    let ios_result = ios::deliver(state, job).await;
     if tokens.is_empty() {
-        warn!(
-            "No push tokens for subscriber {} in project {}",
-            sub_id, job.project_id
-        );
-        return Ok(Delivery::new("skipped", None));
+        return ios_result.unwrap_or_else(|| Ok(Delivery::new("skipped", None)));
     }
 
     // Web Push / FCM share one connector; APNs device tokens go to Apple
@@ -1305,14 +1356,19 @@ async fn dispatch_push(state: &Arc<AppState>, job: &Job, req: SendRequest) -> Se
         None => None,
     };
     if web_or_fcm.is_none() && apns.is_none() {
-        return Err(ProviderError::permanent(
-            "none",
-            "push connector not configured",
-        ));
+        return ios_result.unwrap_or_else(|| {
+            Err(ProviderError::permanent(
+                "none",
+                "push connector not configured",
+            ))
+        });
     }
 
-    let mut accepted: Option<Delivery> = None;
-    let mut last_error: Option<ProviderError> = None;
+    let (mut accepted, mut last_error) = match ios_result {
+        Some(Ok(delivery)) => (Some(delivery), None),
+        Some(Err(err)) => (None, Some(err)),
+        None => (None, None),
+    };
     for token in tokens {
         let mut push_req = req.clone();
         let is_apns = token.platform.eq_ignore_ascii_case("apns");
@@ -1609,6 +1665,83 @@ mod tests {
         ))));
         assert!(!should_fail_over(&Err(ProviderError::suppressed("bounce"))));
         assert!(!should_fail_over(&Ok(Delivery::new("resend", None))));
+    }
+
+    /// Answers what the test gives it and counts the calls; no network.
+    struct Scripted {
+        provider: &'static str,
+        answer: SendResult,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Scripted {
+        fn new(provider: &'static str, answer: SendResult) -> Self {
+            Self {
+                provider,
+                answer,
+                calls: Default::default(),
+            }
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Connector for Scripted {
+        fn channel(&self) -> Channel {
+            Channel::Sms
+        }
+        fn provider(&self) -> &'static str {
+            self.provider
+        }
+        async fn send(&self, _: &SendRequest) -> SendResult {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.answer.clone()
+        }
+    }
+
+    /// How the SMS fallback can fail: an SMS lost while the fallback could
+    /// send it, the same SMS sent twice, or a refused person reached anyway.
+    #[tokio::test]
+    async fn an_sms_leaves_once_through_the_fallback_only_when_the_primary_cannot_take_it() {
+        let req = SendRequest {
+            recipient: "+33639980000".into(),
+            subject: None,
+            body: "hello".into(),
+            body_html: None,
+            from_email: None,
+            from_name: None,
+            metadata: serde_json::json!({}),
+        };
+        let twilio = || Scripted::new("twilio", Ok(Delivery::new("twilio", Some("SM1".into()))));
+        for refused in [
+            ProviderError::other_provider("smsmode", "INSUFFICIENT_CREDIT"),
+            ProviderError::transient("smsmode", "HTTP 503"),
+            ProviderError::rate_limited("smsmode", None, "HTTP 429"),
+        ] {
+            let (primary, fallback) = (Scripted::new("smsmode", Err(refused)), twilio());
+            let sent = send_sms(&primary, Some(&fallback), &req).await;
+            assert_eq!(sent.expect("sent").provider, "twilio");
+            assert_eq!((primary.calls(), fallback.calls()), (1, 1));
+        }
+
+        let accepted = Scripted::new("smsmode", Ok(Delivery::new("smsmode", None)));
+        let blacklisted = Scripted::new(
+            "smsmode",
+            Err(ProviderError::permanent("smsmode", "BLACKLISTED")),
+        );
+        for primary in [accepted, blacklisted] {
+            let fallback = twilio();
+            let result = send_sms(&primary, Some(&fallback), &req).await;
+            assert_eq!(result.is_ok(), primary.answer.is_ok());
+            assert_eq!(fallback.calls(), 0);
+        }
+
+        // Without a fallback, the primary's own answer decides.
+        let down = Scripted::new("smsmode", Err(ProviderError::transient("smsmode", "503")));
+        let error = send_sms(&down, None, &req).await.expect_err("refused");
+        assert_eq!(error.kind, ProviderErrorKind::Transient);
     }
 
     #[test]

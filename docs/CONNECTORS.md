@@ -63,13 +63,33 @@ created). A sender is at most 11 characters, an E.164 number written without
 its `+`; a longer one is refused at enqueue. Nobody can answer an
 alphanumeric sender: for replies, send from a number smsmode rents you or from
 the channel's short code (`36034`), which smsmode shows as one of its shared
-short codes (38047, 38164…, not always the same one).
+short codes (38047, 38164…, not always the same one). With `SMS_FROM` set to
+that short code, every message leaves from it whatever `sms.from` says: a
+reply comes back on no other sender.
 smsmode reads a text as GSM 7-bit and silently replaces what that alphabet
 lacks (`’` becomes `'`, an emoji `?`), so notifyd sends any text outside
 GSM 03.38 as `UNICODE` (70 characters per part instead of 160), as Twilio
 does on its own. The job id is the message's `refClient`: smsmode copies it
 onto the replies to that message, so a project receiving them (channel
 webhook « Réception de SMS (MO) ») can tell which notifyd job was answered.
+
+### Failover — `SMS_FALLBACK_PROVIDER`
+
+A second SMS provider, with its own variables exactly as if it were primary,
+and `SMS_FALLBACK_FROM`, the sender it uses when the message names none in
+`sms.from` (senders are the provider's own). Named without its sender or its
+credentials, it stops the start.
+
+A message goes out through the fallback in the same worker tick when the
+primary answers 429 or 5xx or fails at the network level, and when smsmode
+refuses the account rather than the message: `401`, `402`, `403`, or a `201`
+already `UNDELIVERABLE` with `INSUFFICIENT_CREDIT`, `DAILY_LIMIT_EXCEEDED`,
+`ORGANISATION_MONTHLY_LIMIT_EXCEEDED` or `ROUTE_NOT_AVAILABLE`. It never does
+for `INVALID_PHONE_NUMBER`, `BLACKLISTED` or `SPAM`. A message smsmode accepts
+and only later reports undeliverable is not sent again: the job turns
+`bounced`. There is no breaker; each message asks the primary first. Metric:
+`notifyd_sms_failovers_total{from,to,outcome}`; the digest warns as soon as one
+SMS left through the fallback.
 
 ### Delivery status (Twilio)
 
@@ -191,6 +211,31 @@ job payload: `{"whatsapp": {"template": {...}}}`.
 `VAPID_SUBJECT` (`mailto:…`) for browsers; `FCM_SERVER_KEY` for FCM legacy.
 A subscription the push service rejects permanently (404/410, bad request) is
 deleted, so it stops failing every send. Pacing `PUSH_RATE_PER_SEC` (50).
+
+## Private iOS alerts
+
+For shared instances, set `APNS_PROJECTS_JSON` in the deployment secret store.
+Its value is a JSON object keyed by authenticated project ID. Each value is an
+array of objects with these fields.
+
+| Field | Meaning |
+|---|---|
+| `topic` | Bundle ID signed for this application |
+| `sandbox` | Boolean, true for the development APNs environment and false for distribution |
+| `key_id` | Apple key ID |
+| `team_id` | Developer team that owns the bundle |
+| `private_key_pem` | Contents of the corresponding .p8 file including the PEM lines |
+
+The TOML equivalent is one `[[connectors.apns_projects."<project>"]]` table per
+environment. The same topic and environment can belong to only one project.
+Provide matching credentials for each environment in use. Leave the legacy
+single-topic settings below unset. Enable the project's `push` channel and
+apply the additive migrations before enabling clients.
+
+Use [the installation API](API.md#private-ios-alerts) to enroll these devices.
+The lock screen carries a generic French alert. The app opens its authenticated
+inbox. Apple receives no sender, message body, record link or routing data.
+Web Push and FCM keep their own message formats and configuration.
 
 ## APNs (iOS, native)
 

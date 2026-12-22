@@ -314,6 +314,14 @@ DELETE /v1/workflows/runs/:id — Cancel a run
 
 ## PUSH TOKENS
 
+Private iOS alerts on a shared instance use APNS_PROJECTS_JSON and a project with push enabled.
+POST /v1/push/ios — Server registers subscriber_id from the session, installation_id (UUID), token
+(hexadecimal), topic (bundle), environment (production or sandbox), optional sound (boolean).
+DELETE /v1/push/ios — Revoke with subscriber_id and installation_id in the body before sign-out.
+POST /v1/push/ios/active — Body and result contain subscriber_ids (up to 500 candidates).
+The push channel delivers generic alerts to these installations, without message text or links.
+Refresh on launch. See docs/API.md and docs/CONNECTORS.md for isolation and expiry.
+
 POST /v1/push-tokens — Register push token
 Body: {"subscriber_id": "user-1", "token": "<device token>", "platform": "apns" | "fcm" | "web", "device_name": "iPhone"}
 Web Push subscriptions: {"subscriber_id", "endpoint", "p256dh", "auth"}. A subscriber may hold several tokens; a push
@@ -431,6 +439,7 @@ from_name = "My App"
 Env-only deployments (no TOML): EMAIL_PROVIDER, RESEND_API_KEY | CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_EMAIL_API_TOKEN (Cloudflare bounces/complaints: CLOUDFLARE_EMAIL_EVENTS_QUEUE_ID + CLOUDFLARE_QUEUES_API_TOKEN)
 | SMTP_HOST/SMTP_PORT/SMTP_USERNAME/SMTP_PASSWORD/SMTP_SECURITY | AGENTMAIL_API_KEY, EMAIL_FROM, EMAIL_FROM_NAME,
 SMS_PROVIDER (telnyx|twilio|smsmode) + SMS_FROM + TELNYX_API_KEY | TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN | SMSMODE_API_KEY (+ SMSMODE_WEBHOOK_SECRET),
+SMS_FALLBACK_PROVIDER + SMS_FALLBACK_FROM (second SMS provider: outage, 429, credit, limit, key, route),
 WORKER_MAX_ATTEMPTS, EMAIL_RATE_PER_SEC, SMS_RATE_PER_SEC, WHATSAPP_RATE_PER_SEC, PUSH_RATE_PER_SEC, RATE_LIMIT_PAUSE_SECS.
 Metrics: GET /v1/metrics (JSON) and GET /v1/metrics/prometheus (text), admin key as x-api-key or Bearer.
 
