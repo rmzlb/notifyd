@@ -412,6 +412,7 @@ Required: `DATABASE_URL`, `JWT_SECRET`, `ADMIN_API_KEY`. Then one provider:
 | `EMAIL_FROM`, `EMAIL_FROM_NAME` | Instance default sender; projects can override |
 | `EMAIL_FALLBACK_PROVIDER` | Second provider on 429 / 5xx |
 | `EMAIL_RATE_PER_SEC` | Outbound pacing per replica |
+| `SMS_FALLBACK_PROVIDER`, `SMS_FALLBACK_FROM` | Second SMS provider when the first cannot take a message, and its sender |
 | `SMS_PROVIDER`, `SMS_FROM` | `telnyx`, `twilio` or `smsmode` with their credentials |
 | `PUBLIC_URL` | Base URL for one-click unsubscribe links and Twilio and smsmode SMS delivery status |
 | `READONLY_API_KEY` | Optional read-only operator key |
