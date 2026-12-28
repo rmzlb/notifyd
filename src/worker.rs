@@ -324,12 +324,22 @@ fn should_fail_over(result: &SendResult) -> bool {
 /// One SMS through `primary`, else through `fallback` when the primary cannot
 /// take it. No breaker: SMS leave one by one, and asking the primary again
 /// costs one request. With both refusing, the fallback's answer decides.
+/// A message the primary took and refused in its report (sms_relay.rs) is
+/// never offered to it again.
 async fn send_sms(
     primary: &dyn Connector,
     fallback: Option<&dyn Connector>,
+    refused_after_accepting: bool,
     req: &SendRequest,
 ) -> SendResult {
-    let first = timed_send(primary, req).await;
+    let first = if refused_after_accepting {
+        Err(ProviderError::other_provider(
+            primary.provider(),
+            "refused in its delivery report",
+        ))
+    } else {
+        timed_send(primary, req).await
+    };
     let (Some(fallback), Err(why)) = (fallback.filter(|_| should_fail_over(&first)), &first) else {
         return first;
     };
@@ -493,7 +503,11 @@ pub(crate) async fn mark_sent_batch(
 async fn finalize_job_result(state: &Arc<AppState>, job: &Job, result: SendResult) {
     let new_status = match result {
         Ok(delivery) => {
-            if let Err(e) = mark_sent(&state.pool, job.id, &delivery).await {
+            // The text may still be needed: see sms_relay.rs.
+            let keep_content = job.channel == "sms"
+                && delivery.provider == "smsmode"
+                && state.config.connectors.relays_refused_sms();
+            if let Err(e) = mark_sent(&state.pool, job.id, &delivery, keep_content).await {
                 error!("Failed to mark job {} as sent: {}", job.id, e);
                 return;
             }
@@ -607,11 +621,14 @@ async fn finalize_job_result(state: &Arc<AppState>, job: &Job, result: SendResul
 /// cleared: the job now stands for the message just sent.
 ///
 /// The same write drops the message content from the payload (migration
-/// 026, src/redaction.rs): nothing reads it after the provider has it.
+/// 026, src/redaction.rs): nothing reads it after the provider has it, unless
+/// `keep_content` says a report still to come may need it (sms_relay.rs). When
+/// that report already put the job back in the queue, nothing is written.
 pub(crate) async fn mark_sent(
     pool: &sqlx::PgPool,
     job_id: uuid::Uuid,
     delivery: &Delivery,
+    keep_content: bool,
 ) -> Result<()> {
     sqlx::query(
         "UPDATE jobs SET
@@ -619,12 +636,14 @@ pub(crate) async fn mark_sent(
              error = CASE WHEN status = 'bounced' AND provider_message_id = $3 THEN error END,
              bounced_at = CASE WHEN status = 'bounced' AND provider_message_id = $3 THEN bounced_at END,
              sent_at = now(), provider = $2, provider_message_id = $3,
-             payload = redact_job_payload(payload)
-         WHERE id = $1",
+             payload = CASE WHEN $4 AND status = 'processing' AND delivered_at IS NULL
+                            THEN payload ELSE redact_job_payload(payload) END
+         WHERE id = $1 AND (refused_message_id IS NULL OR refused_message_id IS DISTINCT FROM $3)",
     )
     .bind(job_id)
     .bind(delivery.provider)
     .bind(&delivery.provider_message_id)
+    .bind(keep_content)
     .execute(pool)
     .await?;
     Ok(())
@@ -1265,6 +1284,7 @@ async fn dispatch_job(state: &Arc<AppState>, job: &Job) -> SendResult {
             return send_sms(
                 &SmsConnector::new(config.clone()),
                 fallback.as_ref().map(|c| c as &dyn Connector),
+                job.refused_message_id.is_some(),
                 &req,
             )
             .await;
@@ -1721,7 +1741,7 @@ mod tests {
             ProviderError::rate_limited("smsmode", None, "HTTP 429"),
         ] {
             let (primary, fallback) = (Scripted::new("smsmode", Err(refused)), twilio());
-            let sent = send_sms(&primary, Some(&fallback), &req).await;
+            let sent = send_sms(&primary, Some(&fallback), false, &req).await;
             assert_eq!(sent.expect("sent").provider, "twilio");
             assert_eq!((primary.calls(), fallback.calls()), (1, 1));
         }
@@ -1733,15 +1753,48 @@ mod tests {
         );
         for primary in [accepted, blacklisted] {
             let fallback = twilio();
-            let result = send_sms(&primary, Some(&fallback), &req).await;
+            let result = send_sms(&primary, Some(&fallback), false, &req).await;
             assert_eq!(result.is_ok(), primary.answer.is_ok());
             assert_eq!(fallback.calls(), 0);
         }
 
         // Without a fallback, the primary's own answer decides.
         let down = Scripted::new("smsmode", Err(ProviderError::transient("smsmode", "503")));
-        let error = send_sms(&down, None, &req).await.expect_err("refused");
+        let error = send_sms(&down, None, false, &req)
+            .await
+            .expect_err("refused");
         assert_eq!(error.kind, ProviderErrorKind::Transient);
+    }
+
+    /// smsmode accepted the message, then refused it in its report: asking it
+    /// again would loop.
+    #[tokio::test]
+    async fn a_relayed_sms_is_never_offered_to_the_primary_again() {
+        let req = SendRequest {
+            recipient: "+33639980000".into(),
+            subject: None,
+            body: "hello".into(),
+            body_html: None,
+            from_email: None,
+            from_name: None,
+            metadata: serde_json::json!({}),
+        };
+        let accepting = || Scripted::new("smsmode", Ok(Delivery::new("smsmode", None)));
+        let (primary, fallback) = (
+            accepting(),
+            Scripted::new("twilio", Ok(Delivery::new("twilio", Some("SM1".into())))),
+        );
+        let sent = send_sms(&primary, Some(&fallback), true, &req).await;
+        assert_eq!(sent.expect("sent").provider, "twilio");
+        assert_eq!((primary.calls(), fallback.calls()), (0, 1));
+
+        // The fallback was removed meanwhile: the job fails, nothing leaves.
+        let primary = accepting();
+        let error = send_sms(&primary, None, true, &req)
+            .await
+            .expect_err("refused");
+        assert_eq!(error.kind, ProviderErrorKind::Permanent);
+        assert_eq!(primary.calls(), 0);
     }
 
     #[test]

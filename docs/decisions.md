@@ -18,6 +18,8 @@ Décisions produit et techniques prises par rmzlb, avec leur raison. Le code fai
 
 - **2026-10-17 — Bascule Twilio → smsmode planifiée, prod toujours Twilio** (vérifié 2026-11-02) : commutateur `SMS_PROVIDER`, transactionnel seulement (pas de STOP), un numéro pour envoi et réception, RCS plus tard ; webhooks signés HMAC-SHA256 (`X-Smsmode-256: sha256=<hex>`), retries 30 s → 24 h ; les MO se lisent dans les deux encodages (GSM7 et UNICODE) ; UNICODE = 70 caractères/segment et ê ç ’ « » ne sont pas GSM7 ; une réponse n'arrive jamais sur un expéditeur alphanumérique. Bloquants : travail entrant HelmAI (réponses) et crédit / offre tarifaire du compte.
 
+- **2026-12-28 — Un SMS refusé par smsmode après acceptation repart une fois par le secours** (go de rmzlb) : smsmode bloque tout lien dont le domaine n'est pas en liste blanche et ne le dit que dans son rapport (`SPAM`, environ 0,1 s après le `201`). `SPAM` n'est donc plus un refus définitif ; `INVALID_PHONE_NUMBER`, `BLACKLISTED` et `UNDELIVERED` le restent. Remplace la règle du 2026-12-22 « `SPAM` ne repart jamais ailleurs ». Conséquence sur l'expurgation du 2026-12-17 : avec un secours configuré, le texte d'un SMS accepté par smsmode reste jusqu'à son rapport, sinon jusqu'au balayage horaire passé dix minutes (`src/sms_relay.rs`, migration `027_sms_relay.sql`).
+
 ## Exploitation
 
 - **2026-08-12 — Pas de rotation des secrets exposés dans une sortie de commande** (option notée 2/10, choisie en connaissance de cause) ; la rotation de `NOTIFYD_API_KEY` est mise de côté. Re-poser la question seulement si le stack est compromis ou les logs partagés.

@@ -70,7 +70,8 @@ Job lifecycle (GET /v1/jobs/:id): pending -> processing -> sent | retry | failed
   POST /webhooks/twilio/status, X-Twilio-Signature, no API key). Twilio delivered -> delivered_at + job.delivered;
   undelivered|failed on a sent (or still processing) job -> bounced, bounced_at, error "twilio <ErrorCode>" + job.bounced;
   smsmode (SMS, need PUBLIC_URL and SMSMODE_WEBHOOK_SECRET; POST /webhooks/smsmode/status, X-Smsmode-256, no API key):
-  DELIVERED -> delivered_at + job.delivered; UNDELIVERABLE|UNDELIVERED -> bounced, bounced_at, error "smsmode <detail>" + job.bounced;
+  DELIVERED -> delivered_at + job.delivered; UNDELIVERABLE|UNDELIVERED -> bounced, bounced_at, error "smsmode <detail>" + job.bounced
+  (with SMS_FALLBACK_PROVIDER, UNDELIVERABLE for SPAM, no route, credit or limit -> back to retry, sent once through the fallback, no job.bounced);
   first terminal status wins; a job's events can arrive in any order, GET /v1/jobs/:id is the truth
 Worker claims jobs ORDER BY priority, scheduled_at: bulk never delays transactional.
 Jobs stuck in processing > 10 min (worker crash) are re-queued by a reaper (attempt consumed).

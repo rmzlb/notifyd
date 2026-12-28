@@ -62,7 +62,8 @@ pub(crate) struct Changed {
 
 /// Records `report` on the SMS or RCS job `job_id` sent through `provider`,
 /// when the job holds `message_id` (or no message yet). A callback for an
-/// unknown job, another provider's job or another message changes nothing.
+/// unknown job, another provider's job, another message or a message already
+/// relayed (sms_relay.rs) changes nothing.
 pub(crate) async fn record(
     pool: &PgPool,
     provider: &'static str,
@@ -74,10 +75,12 @@ pub(crate) async fn record(
     // callback can beat by a few milliseconds.
     let job: Option<(String, bool, Option<String>)> = sqlx::query_as(
         "SELECT status, delivered_at IS NOT NULL, provider_message_id FROM jobs
-         WHERE id = $1 AND channel IN ('sms', 'rcs') AND (provider = $2 OR provider IS NULL)",
+         WHERE id = $1 AND channel IN ('sms', 'rcs') AND (provider = $2 OR provider IS NULL)
+           AND (refused_message_id IS NULL OR refused_message_id <> $3)",
     )
     .bind(job_id)
     .bind(provider)
+    .bind(message_id)
     .fetch_optional(pool)
     .await?;
     let Some((status, delivered, held_id)) = job else {
@@ -124,7 +127,8 @@ async fn apply(
         Outcome::Delivered => (
             "job.delivered",
             sqlx::query_as(
-                "UPDATE jobs SET delivered_at = now()
+                "UPDATE jobs SET delivered_at = now(), payload = CASE WHEN status = 'sent'
+                     THEN redact_job_payload(payload) ELSE payload END
                  WHERE id = $1 AND provider_message_id = $2
                    AND delivered_at IS NULL AND status <> 'bounced'
                  RETURNING channel, project_id, subscriber_id",
@@ -136,7 +140,9 @@ async fn apply(
         ),
         Outcome::Bounced(error) => {
             let changed = sqlx::query_as(
-                "UPDATE jobs SET status = 'bounced', bounced_at = now(), error = $3
+                "UPDATE jobs SET status = 'bounced', bounced_at = now(), error = $3,
+                     payload = CASE WHEN status = 'sent'
+                         THEN redact_job_payload(payload) ELSE payload END
                  WHERE id = $1 AND provider_message_id = $2
                    AND status IN ('sent', 'processing') AND delivered_at IS NULL
                  RETURNING channel, project_id, subscriber_id",

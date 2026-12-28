@@ -12,7 +12,10 @@
 //! When:
 //! - `sent` (the provider accepted, or the job was skipped): in the same
 //!   write that records the send (worker.rs `mark_sent`, `mark_sent_batch`,
-//!   `mark_skipped`), so no copy of the content outlives the send;
+//!   `mark_skipped`), so no copy of the content outlives the send. One
+//!   exception: an SMS smsmode accepted while a fallback is set keeps it until
+//!   its delivery report, which may refuse the message (sms_relay.rs); the
+//!   hourly sweep ends that wait past ten minutes;
 //! - `failed` / `cancelled`: a human may still retry the job
 //!   (`POST /v1/jobs/:id/retry`), which re-renders from the payload, so the
 //!   content stays for [`RETRY_WINDOW`] after the last attempt. The hourly
@@ -226,7 +229,7 @@ mod tests {
 
         // Single send, the per-job path.
         let single = job(&pool, &project, "email", "processing", &original, Some(0)).await;
-        crate::worker::mark_sent(&pool, single, &Delivery::new("resend", Some("m-1".into())))
+        crate::worker::mark_sent(&pool, single, &Delivery::new("resend", Some("m-1".into())), false)
             .await
             .expect("mark_sent");
         assert_redacted(&payload_of(&pool, single).await, &original);
@@ -347,7 +350,7 @@ mod tests {
         const SID: &str = "SM00000000000000000000000000000099";
 
         let sms = job(&pool, &project, "sms", "processing", &original, Some(0)).await;
-        crate::worker::mark_sent(&pool, sms, &Delivery::new("twilio", Some(SID.into())))
+        crate::worker::mark_sent(&pool, sms, &Delivery::new("twilio", Some(SID.into())), false)
             .await
             .expect("mark_sent");
         assert!(redacted_at(&payload_of(&pool, sms).await).is_some());

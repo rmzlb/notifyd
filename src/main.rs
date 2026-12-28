@@ -18,6 +18,7 @@ mod pii;
 mod redaction;
 mod segments;
 mod send_window;
+mod sms_relay;
 mod sms_status;
 mod smsmode_status;
 mod sse;

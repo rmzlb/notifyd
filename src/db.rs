@@ -31,10 +31,13 @@ pub struct Job {
     /// Subscriber-facing stream this message belongs to ("tips", "billing"…);
     /// preferences can opt out of it per channel. See migration 021.
     pub topic: Option<String>,
+    /// The message smsmode accepted then refused: the job is on its way
+    /// through the fallback (src/sms_relay.rs, migration 027).
+    pub refused_message_id: Option<String>,
 }
 
 /// Column list shared by every `SELECT … FROM jobs` that loads a [`Job`].
-pub const JOB_COLUMNS: &str = "id, project_id, channel, subscriber_id, recipient, template_id, payload, status, scheduled_at, attempts, max_attempts, next_retry_at, idempotency_key, created_at, sent_at, error, priority, provider, provider_message_id, claimed_at, topic";
+pub const JOB_COLUMNS: &str = "id, project_id, channel, subscriber_id, recipient, template_id, payload, status, scheduled_at, attempts, max_attempts, next_retry_at, idempotency_key, created_at, sent_at, error, priority, provider, provider_message_id, claimed_at, topic, refused_message_id";
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct InboxMessage {
