@@ -84,10 +84,20 @@ A message goes out through the fallback in the same worker tick when the
 primary answers 429 or 5xx or fails at the network level, and when smsmode
 refuses the account rather than the message: `401`, `402`, `403`, or a `201`
 already `UNDELIVERABLE` with `INSUFFICIENT_CREDIT`, `DAILY_LIMIT_EXCEEDED`,
-`ORGANISATION_MONTHLY_LIMIT_EXCEEDED` or `ROUTE_NOT_AVAILABLE`. It never does
-for `INVALID_PHONE_NUMBER`, `BLACKLISTED` or `SPAM`. A message smsmode accepts
-and only later reports undeliverable is not sent again: the job turns
-`bounced`. There is no breaker; each message asks the primary first. Metric:
+`ORGANISATION_MONTHLY_LIMIT_EXCEEDED`, `ROUTE_NOT_AVAILABLE` or `SPAM` (how
+smsmode refuses a link whose domain it has not whitelisted). It never does for
+`INVALID_PHONE_NUMBER` or `BLACKLISTED`. There is no breaker; each message asks
+the primary first.
+
+smsmode often accepts a message and gives those same reasons a moment later, in
+its delivery report. An `UNDELIVERABLE` report with one of them puts the job
+back in the queue (`retry`, `refused_message_id` set) and the worker sends it
+through the fallback only, once; `job.bounced` does not fire, and the
+fallback's own receipt or failure ends the job. `UNDELIVERED` (the phone never
+took it) still bounces the job. This needs `PUBLIC_URL` and
+`SMSMODE_WEBHOOK_SECRET`, like the reports. It also needs the text: with a
+fallback set, a job smsmode accepted keeps its content until its report, else
+until the hourly sweep past ten minutes (`src/sms_relay.rs`). Metric:
 `notifyd_sms_failovers_total{from,to,outcome}`; the digest warns as soon as one
 SMS left through the fallback.
 
@@ -132,7 +142,7 @@ records them with the same rules as Twilio's:
 | smsmode `status.value` | Job | Webhook event |
 |---|---|---|
 | `DELIVERED` | `delivered_at` stamped, status unchanged (`sent`) | `job.delivered` |
-| `UNDELIVERABLE`, `UNDELIVERED` | the job turns `bounced`: `error` = `smsmode <status.detail>` (e.g. `smsmode SPAM`, `smsmode INSUFFICIENT_CREDIT`), or `smsmode <status.value>` without a detail | `job.bounced` |
+| `UNDELIVERABLE`, `UNDELIVERED` | unless it leaves again through the fallback (above), the job turns `bounced`: `error` = `smsmode <status.detail>` (e.g. `smsmode SPAM`, `smsmode INSUFFICIENT_CREDIT`), or `smsmode <status.value>` without a detail | `job.bounced` |
 | `SCHEDULED`, `ENROUTE` | unchanged | none |
 
 A send smsmode answers `201` with a message already `UNDELIVERABLE` or

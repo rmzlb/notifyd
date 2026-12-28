@@ -12,9 +12,10 @@ pub const JOB_ID_METADATA: &str = "notifyd_job_id";
 
 const SMSMODE_MESSAGES_URL: &str = "https://rest.smsmode.com/sms/v1/messages";
 
-/// smsmode's reasons that concern the message or the person, not the account:
-/// any other provider would be asked to send what must not or cannot go.
-const SMSMODE_MESSAGE_REFUSALS: [&str; 3] = ["INVALID_PHONE_NUMBER", "BLACKLISTED", "SPAM"];
+/// smsmode's reasons that concern the number or the person: any other provider
+/// would be asked to send what must not or cannot go. `SPAM` is not one: it is
+/// how smsmode refuses a link whose domain it has not whitelisted.
+const SMSMODE_RECIPIENT_REFUSALS: [&str; 2] = ["INVALID_PHONE_NUMBER", "BLACKLISTED"];
 
 /// Longest sender smsmode takes: 11 letters or digits, a number without `+`.
 const SMSMODE_SENDER_MAX: usize = 11;
@@ -349,6 +350,12 @@ fn is_gsm7(text: &str) -> bool {
         .all(|c| DEFAULT.contains(c) || EXTENSION.contains(c))
 }
 
+/// Whether another provider may carry what smsmode refuses for `detail`.
+/// Without a reason, nothing says it could.
+pub(crate) fn smsmode_refusal_is_its_own(detail: Option<&str>) -> bool {
+    detail.is_some_and(|detail| !SMSMODE_RECIPIENT_REFUSALS.contains(&detail))
+}
+
 /// A 201 whose message smsmode already declares undeliverable (no route, no
 /// credit…): the job fails now rather than waiting for a report.
 pub(super) fn smsmode_refusal(json: &Value) -> Option<ProviderError> {
@@ -362,11 +369,10 @@ pub(super) fn smsmode_refusal(json: &Value) -> Option<ProviderError> {
         Some(detail) => format!("smsmode {value} {detail}"),
         None => format!("smsmode {value}"),
     };
-    Some(match detail {
-        Some(detail) if !SMSMODE_MESSAGE_REFUSALS.contains(&detail) => {
-            ProviderError::other_provider("smsmode", message)
-        }
-        _ => ProviderError::permanent("smsmode", message),
+    Some(if smsmode_refusal_is_its_own(detail) {
+        ProviderError::other_provider("smsmode", message)
+    } else {
+        ProviderError::permanent("smsmode", message)
     })
 }
 
@@ -653,8 +659,8 @@ mod tests {
         let delivered = json!({"messageId": "m1", "status": {"value": "DELIVERED"}});
         assert!(smsmode_refusal(&delivered).is_none());
         assert!(smsmode_refusal(&json!({})).is_none());
-        // Another provider can send what the account or its routes refuse,
-        // never what concerns the number, the person or the text.
+        // Another provider can send what the account, its routes or its link
+        // filter refuse, never what concerns the number or the person.
         for (detail, other_provider) in [
             (Some("INSUFFICIENT_CREDIT"), true),
             (Some("DAILY_LIMIT_EXCEEDED"), true),
@@ -662,7 +668,7 @@ mod tests {
             (Some("ROUTE_NOT_AVAILABLE"), true),
             (Some("INVALID_PHONE_NUMBER"), false),
             (Some("BLACKLISTED"), false),
-            (Some("SPAM"), false),
+            (Some("SPAM"), true),
             (None, false),
         ] {
             let refused = smsmode_refusal(
