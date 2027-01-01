@@ -372,6 +372,12 @@ pub trait Connector: Send + Sync {
 
     async fn send(&self, req: &SendRequest) -> SendResult;
 
+    /// Whether the provider can carry this message as it is. Asked of a
+    /// fallback before it gets one: the primary keeps what it cannot carry.
+    fn accepts(&self, _req: &SendRequest) -> bool {
+        true
+    }
+
     /// Default batch implementation: sequential `send()` calls.
     /// Connectors that have a native bulk endpoint (e.g. Resend's
     /// `/emails/batch`) override this to coalesce N requests into a

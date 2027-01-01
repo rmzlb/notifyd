@@ -1,5 +1,6 @@
 pub mod admin_ops;
 pub mod auth;
+pub mod body_limit;
 pub mod channels;
 pub mod health;
 pub mod inbox;
@@ -78,6 +79,14 @@ pub fn router(state: Arc<AppState>) -> Router {
 fn api_routes(state: Arc<AppState>) -> Router {
     use axum::routing::{delete, get, patch, post};
 
+    // An email carries its files: these two read a larger body.
+    let email = || {
+        post(send::send_notification).layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            body_limit::email_body,
+        ))
+    };
+
     Router::new()
         // Health + Metrics
         .route("/health", get(health::health))
@@ -86,8 +95,8 @@ fn api_routes(state: Arc<AppState>) -> Router {
         // Auth
         .route("/auth/subscriber-token", post(auth::subscriber_token))
         // Send
-        .route("/send", post(send::send_notification))
-        .route("/schedule", post(send::send_notification))
+        .route("/send", email())
+        .route("/schedule", email())
         .route("/batch", post(send::batch_notification))
         .route("/segments/preview", post(send::preview_segment))
         // What this project can send on this instance

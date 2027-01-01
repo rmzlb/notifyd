@@ -206,7 +206,7 @@ Send a notification via one or more channels. Jobs are queued and processed asyn
 | `vars` | `object` | ❌ | Template variables |
 | `scheduled_at` | `ISO 8601` | ❌ | Schedule for future delivery (default: now) |
 | `idempotency_key` | `string` | ❌ | Dedupes sends: reusing a key held by a live or succeeded job returns that job untouched (no re-send); a `failed`/`cancelled` job releases its key, so retrying after a failure creates a fresh job |
-| `attachments` | `object[]` | ❌ | Email only. `[{ "filename", "content" (base64), "content_type"? }]`. Forces single-send (Resend batch rejects attachments). The whole request body is capped at 5 MB (`413` beyond), so keep attachments under ~3.5 MB once base64-encoded. |
+| `attachments` | `object[]` | ❌ | Email only. `[{ "filename", "content" (base64), "content_type"? }]`. Forces single-send (Resend batch rejects attachments). 20 MB of files at most, in one file or several: the request is capped at 30 MiB on `/v1/send` and `/v1/schedule` (`413` beyond), for a known key only and with a `Content-Length`; every other request at 5 MiB. |
 | `cc` | `string[]` | ❌ | Email only. Up to 10 carbon-copy recipients; duplicates are removed. |
 | `reply_to` | `string` or `string[]` | ❌ | Email only. Address that receives replies. Several addresses (all receive the reply) need the `resend` provider; other providers take one and refuse a list with 422. |
 | `from_name` | `string` | ❌ | Email only. Sender display name for this email (1–100 characters, no control characters nor `" < > \`). The address stays the project's `from_email` (or the instance's): only its domain is verified. |
@@ -299,7 +299,7 @@ The worker classifies every provider answer:
 | Provider answer | Job | Notes |
 |---|---|---|
 | accepted | `sent` | `provider_message_id` stored |
-| `429`, `5xx`, network — with `EMAIL_FALLBACK_PROVIDER` set | sent through the fallback at once | the primary rests for `EMAIL_FAILOVER_COOLDOWN_SECS`; `provider` on the job names the connector that accepted |
+| `429`, `5xx`, network — with `EMAIL_FALLBACK_PROVIDER` set | sent through the fallback at once | the primary rests for `EMAIL_FAILOVER_COOLDOWN_SECS`; `provider` on the job names the connector that accepted. A refusal by the fallback, whatever it is, leaves the job in `retry`; a message the fallback cannot carry (over 25 MiB or several reply addresses for Cloudflare) waits for the primary |
 | `429` | `retry`, attempt **not** consumed | the channel lane pauses for `Retry-After` (default `RATE_LIMIT_PAUSE_SECS`) |
 | `5xx`, timeout, network | `retry` | backoff 30 s → 2 min → 10 min → 30 min → 2 h (±20 % jitter), `failed` after `max_attempts` (default 5) |
 | other `4xx`, invalid recipient, unverified sender, integrity violation | `failed` at once | retrying the same request would give the same answer |

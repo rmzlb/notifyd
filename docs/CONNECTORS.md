@@ -36,7 +36,11 @@ When the primary answers 429, 5xx or fails at the network level, the message
 goes out through the fallback **in the same worker tick** and a breaker
 opens: for `EMAIL_FAILOVER_COOLDOWN_SECS` (60) every email uses the fallback,
 then the primary is tried again. Permanent errors (bad address, unverified
-sender) never fail over: they would fail at any provider. Metrics:
+sender) never fail over: they would fail at any provider. The fallback never
+has the last word: its refusal leaves the job to `retry`, for the primary to
+answer. A message it cannot carry never reaches it and waits for the primary;
+for Cloudflare, one over 25 MiB or with several reply addresses. A provider
+silent for 60 seconds counts as a network failure. Metrics:
 `notifyd_email_failovers_total{from,to,outcome}`; the digest reports the
 breaker state and suggests a fallback when none is configured.
 

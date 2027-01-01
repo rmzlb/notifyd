@@ -35,12 +35,30 @@ pub fn extract_api_key(headers: &HeaderMap) -> &str {
         .trim()
 }
 
+/// The project of a request, within its rate limit.
 pub async fn extract_project(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Project, (StatusCode, Json<Value>)> {
-    let api_key = extract_api_key(headers);
+    let project = find_project(state, extract_api_key(headers)).await?;
+    if !state
+        .rate_limiter
+        .check(&project.id, project.rate_limit)
+        .await
+    {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": "Rate limit exceeded"})),
+        ));
+    }
+    Ok(project)
+}
 
+/// The project that holds this key. Costs it nothing of its rate limit.
+pub async fn find_project(
+    state: &AppState,
+    api_key: &str,
+) -> Result<Project, (StatusCode, Json<Value>)> {
     if api_key.is_empty() {
         return Err((
             StatusCode::UNAUTHORIZED,
@@ -51,12 +69,6 @@ pub async fn extract_project(
     // 1. Check TOML config (fast path, constant-time compare)
     for (id, proj) in &state.config.projects {
         if constant_time_eq(proj.api_key.as_bytes(), api_key.as_bytes()) {
-            if !state.rate_limiter.check(id, 600).await {
-                return Err((
-                    StatusCode::TOO_MANY_REQUESTS,
-                    Json(json!({"error": "Rate limit exceeded"})),
-                ));
-            }
             return Ok(Project {
                 id: id.clone(),
                 rate_limit: 600,
@@ -76,26 +88,17 @@ pub async fn extract_project(
     .await
     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "DB error"}))))?;
 
-    if let Some((id, rate_limit, channels)) = row {
-        // Rate limit check
-        let limit = rate_limit.unwrap_or(600) as u32;
-        if !state.rate_limiter.check(&id, limit).await {
-            return Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({"error": "Rate limit exceeded"})),
-            ));
-        }
-        return Ok(Project {
-            id,
-            rate_limit: limit,
-            channels: channels.unwrap_or_default(),
-        });
-    }
-
-    Err((
-        StatusCode::UNAUTHORIZED,
-        Json(json!({"error": "Invalid API key"})),
-    ))
+    let (id, rate_limit, channels) = row.ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "Invalid API key"})),
+        )
+    })?;
+    Ok(Project {
+        id,
+        rate_limit: rate_limit.unwrap_or(600) as u32,
+        channels: channels.unwrap_or_default(),
+    })
 }
 
 /// Constant-time byte comparison to prevent timing attacks on API key validation

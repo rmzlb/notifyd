@@ -19,6 +19,9 @@ use async_trait::async_trait;
 use serde_json::{json, Value};
 use tracing::info;
 
+/// A message, files included, as Cloudflare counts it.
+const MESSAGE_MAX: usize = 25 * 1_048_576;
+
 pub struct CloudflareEmailConnector {
     config: EmailConfig,
     client: reqwest::Client,
@@ -28,7 +31,7 @@ impl CloudflareEmailConnector {
     pub fn new(config: EmailConfig) -> Self {
         Self {
             config,
-            client: reqwest::Client::new(),
+            client: super::email::http_client(),
         }
     }
 
@@ -144,6 +147,20 @@ impl Connector for CloudflareEmailConnector {
 
     fn provider(&self) -> &'static str {
         "cloudflare"
+    }
+
+    /// Within its size, files counted as the base64 lines they become (76
+    /// characters, then a line break), and for one reply address: it takes
+    /// no list.
+    fn accepts(&self, req: &SendRequest) -> bool {
+        let files: usize = normalized_attachments(&req.metadata)
+            .iter()
+            .filter_map(|file| file["content"].as_str())
+            .map(|content| content.len() + content.len() / 38)
+            .sum();
+        let text = req.body.len() + req.body_html.as_deref().map_or(0, str::len);
+        let one_reply_address = !req.metadata.get("reply_to").is_some_and(Value::is_array);
+        files + text <= MESSAGE_MAX && one_reply_address
     }
 
     async fn send(&self, req: &SendRequest) -> SendResult {

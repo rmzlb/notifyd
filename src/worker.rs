@@ -107,14 +107,14 @@ async fn process_batch(state: &Arc<AppState>) -> Result<()> {
     tx.commit().await?;
 
     // Plain emails go through the connector's batch path (one provider call
-    // for up to `batch_max` messages); emails with attachments and every
-    // other channel dispatch one by one, a few in flight at a time.
+    // for up to `batch_max` messages); those not every provider carries and
+    // every other channel dispatch one by one, a few in flight at a time.
     let (email_jobs, mut other_jobs): (Vec<_>, Vec<_>) =
         jobs.into_iter().partition(|j| j.channel == "email");
-    let (email_batch_jobs, email_attachment_jobs): (Vec<_>, Vec<_>) = email_jobs
+    let (email_batch_jobs, single_email_jobs): (Vec<_>, Vec<_>) = email_jobs
         .into_iter()
-        .partition(|j| !job_has_attachments(j));
-    other_jobs.extend(email_attachment_jobs);
+        .partition(|j| !leaves_alone(&j.payload));
+    other_jobs.extend(single_email_jobs);
 
     if !email_batch_jobs.is_empty() {
         process_email_batch(state, email_batch_jobs).await;
@@ -210,7 +210,7 @@ async fn process_email_batch(state: &Arc<AppState>, jobs: Vec<Job>) {
         return;
     }
 
-    let (connector, fallback) = email_connectors(state, config);
+    let (connector, fallback) = email_connectors(state, config, None);
     let chunk_size = connector.batch_max().max(1);
     for chunk in prepared.chunks(chunk_size) {
         // One provider request per chunk: one token.
@@ -288,29 +288,27 @@ async fn finalize_sent_batch(
     info!("{} job(s) sent via {}", sent.len(), sent[0].1.provider);
 }
 
-/// Primary and fallback email connectors. While the breaker is open the
-/// fallback takes the primary's seat, so nothing waits on a provider that
-/// just told us to stop.
+/// The email connectors of one message, or of messages without files
+/// (`failover::seats`).
 fn email_connectors(
     state: &Arc<AppState>,
     primary: crate::config::EmailConfig,
+    req: Option<&SendRequest>,
 ) -> (Box<dyn Connector>, Option<Box<dyn Connector>>) {
-    let fallback_cfg = state.config.connectors.email_fallback.clone();
-    match fallback_cfg {
-        Some(fb) if state.email_breaker.is_open() => {
-            info!(
-                "Email primary provider resting ({:?} left) — sending through fallback {}",
-                state.email_breaker.open_for().unwrap_or_default(),
-                fb.provider
-            );
-            (create_email_connector(fb), None)
-        }
-        Some(fb) => (
-            create_email_connector(primary),
-            Some(create_email_connector(fb)),
-        ),
-        None => (create_email_connector(primary), None),
+    let fallback = state.config.connectors.email_fallback.clone();
+    let resting = fallback.is_some() && state.email_breaker.is_open();
+    if resting {
+        info!(
+            "Email primary provider resting ({:?} left)",
+            state.email_breaker.open_for().unwrap_or_default()
+        );
     }
+    crate::failover::seats(
+        create_email_connector(primary),
+        fallback.map(create_email_connector),
+        resting,
+        req,
+    )
 }
 
 fn should_fail_over(result: &SendResult) -> bool {
@@ -407,8 +405,8 @@ async fn failover_results(
         metrics::record_failover(primary.provider(), fallback.provider(), outcome);
         match second {
             Ok(delivery) => results[i] = Ok(delivery),
-            // Both refused: keep the fallback's answer (it is the fresher
-            // one); the normal retry policy applies to it.
+            // Both refused: the fallback's answer is the fresher one, never
+            // a final one (`failover::Backup`): the job is retried.
             Err(err) => results[i] = Err(err),
         }
     }
@@ -1249,7 +1247,7 @@ async fn dispatch_job(state: &Arc<AppState>, job: &Job) -> SendResult {
             let config = state.config.connectors.email.as_ref().ok_or_else(|| {
                 ProviderError::permanent("none", "email connector not configured")
             })?;
-            let (primary, fallback) = email_connectors(state, config.clone());
+            let (primary, fallback) = email_connectors(state, config.clone(), Some(&req));
             state.pacer.acquire("email").await;
             let started = Instant::now();
             let first = primary.send(&req).await;
@@ -1514,15 +1512,15 @@ fn is_transactional(payload: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// True when an email job carries a non-empty `attachments` array in its
-/// payload. Such jobs must NOT go through Resend's `/emails/batch`
-/// (which rejects attachments) — the worker routes them to single-send.
-fn job_has_attachments(job: &Job) -> bool {
-    job.payload
+/// True for an email with attachments, which Resend's `/emails/batch`
+/// rejects, or several reply addresses, which a fallback may not carry: the
+/// worker sends it on its own.
+fn leaves_alone(payload: &Value) -> bool {
+    payload
         .get("attachments")
-        .and_then(|v| v.as_array())
-        .map(|a| !a.is_empty())
-        .unwrap_or(false)
+        .and_then(Value::as_array)
+        .is_some_and(|files| !files.is_empty())
+        || payload.get("reply_to").is_some_and(Value::is_array)
 }
 
 /// Inline subject/body/body_html from the request, with `{{vars}}` filled in
@@ -1669,6 +1667,25 @@ mod tests {
         for (got, want) in seconds.iter().zip(expected.iter()) {
             let (lo, hi) = ((*want as f64 * 0.79) as i64, (*want as f64 * 1.21) as i64);
             assert!(*got >= lo && *got <= hi, "got {got} for expected ~{want}");
+        }
+    }
+
+    /// In a batch, the fallback would drop the second reply address.
+    #[test]
+    fn an_email_not_every_provider_carries_leaves_alone() {
+        for (payload, alone) in [
+            (serde_json::json!({"reply_to": "a@example.com"}), false),
+            (serde_json::json!({"attachments": []}), false),
+            (
+                serde_json::json!({"attachments": [{"content": "QUJD"}]}),
+                true,
+            ),
+            (
+                serde_json::json!({"reply_to": ["a@example.com", "b@example.com"]}),
+                true,
+            ),
+        ] {
+            assert_eq!(leaves_alone(&payload), alone, "{payload}");
         }
     }
 

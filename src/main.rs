@@ -235,9 +235,9 @@ async fn main() -> anyhow::Result<()> {
 
     let app = api::router(state)
         .layer(axum::middleware::from_fn(request_id_middleware))
-        // 5 Mo : un e-mail transactionnel avec une facture PDF en pièce jointe
-        // (base64) doit passer ; Resend accepte 40 Mo par message.
-        .layer(axum::extract::DefaultBodyLimit::max(5 * 1_048_576))
+        .layer(axum::extract::DefaultBodyLimit::max(
+            api::body_limit::BODY_MAX,
+        ))
         .layer(cors)
         .layer(trace_layer());
 
