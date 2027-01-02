@@ -35,14 +35,22 @@ verified at both providers.
 When the primary answers 429, 5xx or fails at the network level, the message
 goes out through the fallback **in the same worker tick** and a breaker
 opens: for `EMAIL_FAILOVER_COOLDOWN_SECS` (60) every email uses the fallback,
-then the primary is tried again. Permanent errors (bad address, unverified
-sender) never fail over: they would fail at any provider. The fallback never
-has the last word: its refusal leaves the job to `retry`, for the primary to
-answer. A message it cannot carry never reaches it and waits for the primary;
-for Cloudflare, one over 25 MiB or with several reply addresses. A provider
-silent for 60 seconds counts as a network failure. Metrics:
-`notifyd_email_failovers_total{from,to,outcome}`; the digest reports the
-breaker state and suggests a fallback when none is configured.
+then the primary is tried again. The fallback does not have the last word
+there: its refusal leaves the job to `retry`, for the primary to answer.
+
+Any other refusal by Cloudflare (4xx: account, sender domain, its own
+suppression list, a header it does not allow) is about Cloudflare, not about
+the message: the fallback sends it at once and the primary does not rest. Both
+refusing, the job is `failed`. A refusal by Resend (bad address, unverified
+sender) does not fail over.
+
+A message only one provider can carry goes to that one alone, whichever is the
+primary: Cloudflare takes neither more than 25 MiB nor several reply
+addresses, so several `reply_to` are accepted as soon as `resend` is primary
+or fallback. A provider silent for 60 seconds counts as a network failure.
+Metrics: `notifyd_email_failovers_total{from,to,outcome}`; the digest reports
+the breaker state, warns about emails the primary refused and the fallback
+sent, and suggests a fallback when none is configured.
 
 ## SMS — `SMS_PROVIDER`
 

@@ -97,6 +97,12 @@ pub fn record_failover(from: &str, to: &str, outcome: &str) {
     FAILOVERS.with_label_values(&[from, to, outcome]).inc();
 }
 
+/// Emails the fallback sent after a refusal of the primary since this
+/// process started.
+pub fn email_failovers(from: &str, to: &str) -> u64 {
+    FAILOVERS.with_label_values(&[from, to, "sent"]).get()
+}
+
 pub fn record_sms_failover(from: &str, to: &str, outcome: &str) {
     SMS_FAILOVERS.with_label_values(&[from, to, outcome]).inc();
 }

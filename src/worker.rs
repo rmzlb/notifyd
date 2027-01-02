@@ -312,11 +312,7 @@ fn email_connectors(
 }
 
 fn should_fail_over(result: &SendResult) -> bool {
-    matches!(
-        result,
-        Err(e) if e.other_provider
-            || matches!(e.kind, ProviderErrorKind::Transient | ProviderErrorKind::RateLimited { .. })
-    )
+    matches!(result, Err(e) if e.other_provider || crate::failover::rests(e))
 }
 
 /// One SMS through `primary`, else through `fallback` when the primary cannot
@@ -364,8 +360,8 @@ async fn timed_send(connector: &dyn Connector, req: &SendRequest) -> SendResult 
     result
 }
 
-/// Re-send through `fallback` every request the primary refused for a
-/// transient reason. Trips the breaker on the first such refusal.
+/// Re-send through `fallback` every request the primary refused and another
+/// provider may take. The primary rests when it is the one in trouble.
 async fn failover_results(
     state: &Arc<AppState>,
     primary: &dyn Connector,
@@ -382,17 +378,26 @@ async fn failover_results(
     if to_retry.is_empty() {
         return results;
     }
-    let cooldown =
-        std::time::Duration::from_secs(state.config.worker.pacing.failover_cooldown_secs.max(1));
-    state.email_breaker.trip(cooldown);
-    warn!(
-        "Email failover: {} message(s) refused by {} — sending through {}, primary rests {:?}",
-        to_retry.len(),
-        primary.provider(),
-        fallback.provider(),
-        cooldown
-    );
+    let in_trouble = results
+        .iter()
+        .any(|result| matches!(result, Err(e) if crate::failover::rests(e)));
+    if in_trouble {
+        let seconds = state.config.worker.pacing.failover_cooldown_secs.max(1);
+        state
+            .email_breaker
+            .trip(std::time::Duration::from_secs(seconds));
+    }
     for i in to_retry {
+        let Err(refusal) = results[i].clone() else {
+            continue;
+        };
+        warn!(
+            "Email failover: refused by {} ({}), sending through {}{}",
+            primary.provider(),
+            refusal.message,
+            fallback.provider(),
+            if in_trouble { ", primary rests" } else { "" }
+        );
         state.pacer.acquire("email").await;
         let started = Instant::now();
         let second = fallback.send(&reqs[i]).await;
@@ -405,9 +410,7 @@ async fn failover_results(
         metrics::record_failover(primary.provider(), fallback.provider(), outcome);
         match second {
             Ok(delivery) => results[i] = Ok(delivery),
-            // Both refused: the fallback's answer is the fresher one, never
-            // a final one (`failover::Backup`): the job is retried.
-            Err(err) => results[i] = Err(err),
+            Err(second) => results[i] = Err(crate::failover::after_both(&refusal, second)),
         }
     }
     results

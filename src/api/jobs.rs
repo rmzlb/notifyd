@@ -106,18 +106,12 @@ pub async fn get_job(
     let provider_events: Vec<Value> = event_rows
         .into_iter()
         .map(|row| {
-            let payload: Value = row.get("payload");
-            json!({
-                "provider": row.get::<String, _>("provider"),
-                "type": row.get::<String, _>("event_type"),
-                "occurred_at": payload.get("created_at").cloned().unwrap_or_else(|| {
-                    json!(row.get::<chrono::DateTime<chrono::Utc>, _>("received_at"))
-                }),
-                "provider_message_id": payload.pointer("/data/email_id").cloned(),
-                "recipients": payload.pointer("/data/to").cloned().unwrap_or_else(|| json!([])),
-                "error": payload.pointer("/data/bounce/message").cloned()
-                    .or_else(|| payload.pointer("/data/error").cloned()),
-            })
+            event_view(
+                row.get("provider"),
+                row.get("event_type"),
+                &row.get("payload"),
+                row.get("received_at"),
+            )
         })
         .collect();
 
@@ -150,6 +144,43 @@ pub async fn get_job(
     })))
 }
 
+/// A stored event as a project reads it, in the same fields whatever the
+/// provider: Resend's events carry a list of addresses, Cloudflare's one.
+fn event_view(
+    provider: &str,
+    event_type: &str,
+    payload: &Value,
+    received_at: chrono::DateTime<chrono::Utc>,
+) -> Value {
+    let at = |pointer: &str| payload.pointer(pointer).cloned();
+    let (occurred_at, message_id, recipients, error) = if provider == "cloudflare" {
+        (
+            at("/metadata/eventTimestamp"),
+            payload
+                .pointer("/payload/messageId")
+                .and_then(Value::as_str)
+                .map(|id| json!(crate::cloudflare_events::normalize_message_id(id))),
+            at("/payload/recipient").map(|recipient| json!([recipient])),
+            crate::cloudflare_events::failure_reason(payload).map(Value::from),
+        )
+    } else {
+        (
+            at("/created_at"),
+            at("/data/email_id"),
+            at("/data/to"),
+            at("/data/bounce/message").or_else(|| at("/data/error")),
+        )
+    };
+    json!({
+        "provider": provider,
+        "type": event_type,
+        "occurred_at": occurred_at.unwrap_or_else(|| json!(received_at)),
+        "provider_message_id": message_id,
+        "recipients": recipients.unwrap_or_else(|| json!([])),
+        "error": error,
+    })
+}
+
 pub async fn cancel_job(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -178,8 +209,57 @@ pub async fn cancel_job(
 
 #[cfg(test)]
 mod tests {
-    use super::email_envelope;
+    use super::{email_envelope, event_view};
     use serde_json::json;
+
+    /// A project follows an email by these fields: each recipient, when, and
+    /// why it failed, whichever provider says it.
+    #[test]
+    fn an_event_reads_the_same_from_either_provider() {
+        let received = chrono::DateTime::parse_from_rfc3339("2027-01-02T10:00:09Z")
+            .expect("date")
+            .to_utc();
+        let resend = event_view(
+            "resend",
+            "email.bounced",
+            &json!({
+                "created_at": "2027-01-02T10:00:00Z",
+                "data": {"email_id": "re_1", "to": ["a@example.com"], "bounce": {"message": "no such user"}}
+            }),
+            received,
+        );
+        assert_eq!(
+            resend,
+            json!({
+                "provider": "resend", "type": "email.bounced", "occurred_at": "2027-01-02T10:00:00Z",
+                "provider_message_id": "re_1", "recipients": ["a@example.com"], "error": "no such user"
+            })
+        );
+        let cloudflare = |event_type: &str, payload: serde_json::Value| {
+            let event =
+                json!({"payload": payload, "metadata": {"eventTimestamp": "2027-01-02T10:00:00Z"}});
+            event_view("cloudflare", event_type, &event, received)
+        };
+        assert_eq!(
+            cloudflare(
+                "email.bounced",
+                json!({
+                    "messageId": "<cf-1@example.com>", "recipient": "a@example.com",
+                    "delivery": {"smtpResponse": "550"}, "bounce": {"reason": "no such user"}
+                })
+            ),
+            json!({
+                "provider": "cloudflare", "type": "email.bounced", "occurred_at": "2027-01-02T10:00:00Z",
+                "provider_message_id": "cf-1@example.com", "recipients": ["a@example.com"], "error": "no such user"
+            })
+        );
+        let delivered = cloudflare(
+            "email.delivered",
+            json!({"messageId": "cf-2", "recipient": "copy@example.com", "delivery": {"smtpResponse": "250 OK"}}),
+        );
+        assert_eq!(delivered["recipients"], json!(["copy@example.com"]));
+        assert_eq!(delivered["error"], json!(null));
+    }
 
     #[test]
     fn exposes_the_exact_persisted_email_envelope() {

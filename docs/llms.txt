@@ -63,11 +63,14 @@ Job lifecycle (GET /v1/jobs/:id): pending -> processing -> sent | retry | failed
   url, attachments) is dropped from the job in the same write (content_redacted_at); cc, reply_to and tags stay.
   failed/cancelled jobs keep their content 7 days after the last attempt (manual retry), then it is dropped too.
 - 429 / 5xx / network with EMAIL_FALLBACK_PROVIDER: sent through the fallback immediately, primary rests EMAIL_FAILOVER_COOLDOWN_SECS (60);
-  a refusal by the fallback is never final (retry), and what it cannot carry (Cloudflare: over 25 MiB, several reply_to) waits for the primary
+  a refusal by the fallback is then never final (retry)
+- any 4xx of Cloudflare with EMAIL_FALLBACK_PROVIDER: sent through the fallback immediately, the primary does not rest; failed if both refuse
+- a message only one of the two providers can carry (Cloudflare takes neither more than 25 MiB nor several reply_to) goes to the other one alone
 - 429: retry WITHOUT consuming an attempt; the whole channel pauses for Retry-After (priorities order the resume, they do not bypass the pause)
 - 5xx / timeout / network: retry with backoff 30s, 2min, 10min, 30min, 2h (+-20% jitter), failed after max_attempts (5)
 - other 4xx, invalid recipient, suppression list: failed immediately
-- after sent, provider feedback: Resend webhooks (email) and Twilio status callbacks (SMS, need PUBLIC_URL;
+- after sent, provider feedback: Resend webhooks or the Cloudflare queue (email: delivered -> delivered_at + job.delivered once;
+  bounced, or rejected/failed by Cloudflare -> bounced + job.bounced) and Twilio status callbacks (SMS, need PUBLIC_URL;
   POST /webhooks/twilio/status, X-Twilio-Signature, no API key). Twilio delivered -> delivered_at + job.delivered;
   undelivered|failed on a sent (or still processing) job -> bounced, bounced_at, error "twilio <ErrorCode>" + job.bounced;
   smsmode (SMS, need PUBLIC_URL and SMSMODE_WEBHOOK_SECRET; POST /webhooks/smsmode/status, X-Smsmode-256, no API key):

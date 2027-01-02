@@ -198,7 +198,7 @@ pub async fn resend_webhook(
     }
 
     match event_type.as_str() {
-        "email.delivered" => mark_delivered(&state.pool, job_id).await,
+        "email.delivered" => mark_delivered(&state, job_id).await,
         "email.bounced" => {
             let bounce_type = payload
                 .pointer("/data/bounce/type")
@@ -267,15 +267,34 @@ pub(crate) struct Bounce<'a> {
     pub message: &'a str,
 }
 
-pub(crate) async fn mark_delivered(pool: &PgPool, job_id: Option<Uuid>) {
-    if let Some(id) = job_id {
-        let _ = sqlx::query(
-            "UPDATE jobs SET delivered_at = COALESCE(delivered_at, now()) WHERE id = $1",
-        )
-        .bind(id)
-        .execute(pool)
-        .await;
+/// Stamps the job and tells the project, once per job.
+pub(crate) async fn mark_delivered(state: &Arc<AppState>, job_id: Option<Uuid>) {
+    let Some(id) = job_id else { return };
+    if let Some((project_id, subscriber_id)) = stamp_delivered(&state.pool, id).await {
+        fire_job_event(
+            state,
+            &project_id,
+            "job.delivered",
+            id,
+            "email",
+            subscriber_id,
+        );
     }
+}
+
+/// The project and subscriber of a job delivered for the first time.
+pub(crate) async fn stamp_delivered(pool: &PgPool, id: Uuid) -> Option<(String, Option<String>)> {
+    sqlx::query_as(
+        "UPDATE jobs SET delivered_at = now() WHERE id = $1 AND delivered_at IS NULL
+         RETURNING project_id, subscriber_id",
+    )
+    .bind(id)
+    .fetch_optional(pool)
+    .await
+    .unwrap_or_else(|e| {
+        warn!("Delivery of job {} not recorded: {}", id, e);
+        None
+    })
 }
 
 /// "marked as spam", with the subject when the provider sends it.

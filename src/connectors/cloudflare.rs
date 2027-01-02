@@ -129,6 +129,27 @@ pub fn outcome_from_result(recipient: &str, result: &Value) -> Result<(), Provid
     Ok(())
 }
 
+/// A refusal is about this account, sender domain, recipient (on Cloudflare's
+/// list: hard bounce, or a soft one for 24 hours), header or size: another
+/// provider may take the message. 409: the domain is not ready yet, later
+/// it is.
+fn refusal(
+    status: reqwest::StatusCode,
+    retry_after: Option<std::time::Duration>,
+    body: &str,
+) -> ProviderError {
+    let error = super::classify_status("cloudflare", status, retry_after, body);
+    match error.kind {
+        super::ProviderErrorKind::Permanent if status == reqwest::StatusCode::CONFLICT => {
+            ProviderError::transient("cloudflare", error.message)
+        }
+        super::ProviderErrorKind::Permanent => {
+            ProviderError::other_provider("cloudflare", error.message)
+        }
+        _ => error,
+    }
+}
+
 /// The id Cloudflare gives the message, stored as the job's
 /// provider_message_id without its angle brackets (delivery events carry it).
 pub fn message_id(result: &Value) -> Option<String> {
@@ -178,12 +199,7 @@ impl Connector for CloudflareEmailConnector {
         let retry_after = super::parse_retry_after(response.headers());
         let text = response.text().await.unwrap_or_default();
         if !status.is_success() {
-            return Err(super::classify_status(
-                "cloudflare",
-                status,
-                retry_after,
-                &text,
-            ));
+            return Err(refusal(status, retry_after, &text));
         }
         let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         if parsed.get("success").and_then(Value::as_bool) == Some(false) {
@@ -195,7 +211,7 @@ impl Connector for CloudflareEmailConnector {
                 .and_then(Value::as_str)
                 .unwrap_or("request rejected")
                 .to_string();
-            return Err(ProviderError::permanent("cloudflare", message));
+            return Err(ProviderError::other_provider("cloudflare", message));
         }
         let result = parsed.get("result").unwrap_or(&Value::Null);
         outcome_from_result(&req.recipient, result)?;
@@ -264,6 +280,31 @@ mod tests {
         let err = outcome_from_result("jane@example.com", &result).unwrap_err();
         assert_eq!(err.kind, super::super::ProviderErrorKind::Permanent);
         assert!(outcome_from_result("other@example.com", &result).is_ok());
+    }
+
+    /// What Cloudflare refuses for its own reasons (account, sender domain,
+    /// suppressed recipient, header, size) another provider may take: with a
+    /// fallback the message leaves, without one it fails as before.
+    #[test]
+    fn a_refusal_of_cloudflare_is_offered_to_the_other_provider() {
+        use super::super::ProviderErrorKind::{Permanent, RateLimited, Transient};
+        let limited = RateLimited { retry_after: None };
+        for (status, kind, elsewhere) in [
+            (400, Permanent, true),
+            (401, Permanent, true),
+            (403, Permanent, true),
+            (409, Transient, false), // the domain is not ready yet
+            (429, limited, false),
+            (503, Transient, false),
+        ] {
+            let status = reqwest::StatusCode::from_u16(status).expect("status");
+            let refusal = refusal(status, None, "{}");
+            assert_eq!(
+                (refusal.kind, refusal.other_provider),
+                (kind, elsewhere),
+                "{status}"
+            );
+        }
     }
 
     #[test]

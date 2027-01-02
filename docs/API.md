@@ -299,7 +299,9 @@ The worker classifies every provider answer:
 | Provider answer | Job | Notes |
 |---|---|---|
 | accepted | `sent` | `provider_message_id` stored |
-| `429`, `5xx`, network — with `EMAIL_FALLBACK_PROVIDER` set | sent through the fallback at once | the primary rests for `EMAIL_FAILOVER_COOLDOWN_SECS`; `provider` on the job names the connector that accepted. A refusal by the fallback, whatever it is, leaves the job in `retry`; a message the fallback cannot carry (over 25 MiB or several reply addresses for Cloudflare) waits for the primary |
+| `429`, `5xx`, network — with `EMAIL_FALLBACK_PROVIDER` set | sent through the fallback at once | the primary rests for `EMAIL_FAILOVER_COOLDOWN_SECS`; `provider` on the job names the connector that accepted. A refusal by the fallback, whatever it is, leaves the job in `retry` |
+| any refusal by Cloudflare (`4xx`) — with `EMAIL_FALLBACK_PROVIDER` set | sent through the fallback at once | it is about Cloudflare's account, domain, list or headers; the primary does not rest. Refused by the fallback too, the job is `failed` |
+| message only one of the two can carry (over 25 MiB or several reply addresses: not Cloudflare) | goes to the other one alone | whichever is the primary |
 | `429` | `retry`, attempt **not** consumed | the channel lane pauses for `Retry-After` (default `RATE_LIMIT_PAUSE_SECS`) |
 | `5xx`, timeout, network | `retry` | backoff 30 s → 2 min → 10 min → 30 min → 2 h (±20 % jitter), `failed` after `max_attempts` (default 5) |
 | other `4xx`, invalid recipient, unverified sender, integrity violation | `failed` at once | retrying the same request would give the same answer |
@@ -725,9 +727,9 @@ curl -X POST http://localhost:3400/v1/admin/webhooks \
 |---|---|
 | `job.sent` | the provider accepted the message, or notifyd skipped it (opt-out, no push token), which the job shows as `provider: "skipped"` |
 | `job.failed` | the job ended `failed` (permanent error, or attempts exhausted) |
-| `job.delivered` | Twilio or smsmode confirmed an SMS delivered (SMS Delivery Status) |
-| `job.bounced` | an email bounced (Resend, any bounce type) or an SMS came back `undelivered` / `failed` (Twilio), `UNDELIVERABLE` / `UNDELIVERED` (smsmode) |
-| `job.complained` | the recipient marked the email as spam (Resend) |
+| `job.delivered` | the provider confirmed the delivery: an email (Resend, Cloudflare; once per job, at its first recipient) or an SMS (Twilio, smsmode) |
+| `job.bounced` | an email bounced (Resend, Cloudflare, any bounce type), or Cloudflare rejected or failed it after accepting it, or an SMS came back `undelivered` / `failed` (Twilio), `UNDELIVERABLE` / `UNDELIVERED` (smsmode) |
+| `job.complained` | the recipient marked the email as spam (Resend, Cloudflare) |
 
 Payload: `{"event", "job_id", "channel", "subscriber_id", "timestamp"}`. It is
 signed with HMAC-SHA256 over the raw body, hex digest in the
@@ -827,7 +829,7 @@ message id). Effects per event:
 
 Events map back to jobs through the `notifyd_job_id` tag that the worker adds
 to every outgoing email. Projects subscribed to outbound webhooks also receive
-`job.bounced` / `job.complained`.
+`job.delivered` / `job.bounced` / `job.complained`.
 
 ### Cloudflare delivery events
 
@@ -859,21 +861,26 @@ and metrics count both providers:
 
 | Cloudflare event | Stored as | Effect |
 |---|---|---|
-| `message.delivered` | `email.delivered` | stamps `jobs.delivered_at` |
+| `message.delivered` | `email.delivered` | stamps `jobs.delivered_at`, `job.delivered` the first time |
 | `message.bounced`, bounce type `hard` | `email.bounced` | job status → `bounced`, **suppression created** |
 | `message.bounced`, bounce type `soft` (retries exhausted) | `email.bounced` | job status → `bounced`, no suppression |
 | `message.complained` | `email.complained` | job stays `sent`, **suppression created** |
 | `message.deferred` | `email.delivery_delayed` | recorded only |
-| `message.rejected` (reason `suppressed`) | `email.suppressed` | recorded only |
-| `message.rejected` (other), `message.failed` | `email.failed` | recorded only |
+| `message.rejected` (reason `suppressed`) | `email.suppressed` | job status → `bounced`, no suppression |
+| `message.rejected` (other), `message.failed` | `email.failed` | job status → `bounced`, no suppression |
 
 Events map back to jobs through `payload.messageId`, the id the send API
 returned (`jobs.provider_message_id`). An event that matches no job goes back
 to the queue once (60 s: the worker may not have stored the id yet); after
 that, events for messages notifyd did not send are dropped, except bounces and
 complaints, which are recorded without a job. A recipient Cloudflare reports
-in `suppressed_recipients` at send time fails the job permanently. Cloudflare also keeps its own suppression list (hard bounces,
-complaints); notifyd's list stays the one projects inspect and release.
+in `suppressed_recipients` at send time fails the job permanently. Cloudflare
+also keeps its own suppression list (hard bounces, complaints, and soft bounces
+for 24 hours), shared by the domain; notifyd's list stays the one projects
+inspect and release. Leave *Drop suppressed recipients* off on the sending
+domain: a message with one such address is then refused whole, and the fallback
+sends it to everybody. `provider_events` on `GET /v1/jobs/:id` reads the same
+for both providers.
 
 ### Commercial unsubscribe (bulk email)
 

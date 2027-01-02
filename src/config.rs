@@ -162,6 +162,15 @@ pub struct ConnectorsConfig {
 }
 
 impl ConnectorsConfig {
+    /// The providers an email can leave through: primary, then fallback.
+    pub fn email_providers(&self) -> Vec<&str> {
+        [&self.email, &self.email_fallback]
+            .into_iter()
+            .flatten()
+            .map(|email| email.provider.as_str())
+            .collect()
+    }
+
     // When multiple projects share one server, only the matching project's
     // Apple configuration can satisfy a push request.
     pub fn project_refusal(

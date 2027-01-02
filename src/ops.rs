@@ -64,7 +64,10 @@ pub struct InstanceInfo {
     /// Seconds before the primary email provider is tried again, when the
     /// failover breaker is open.
     pub email_primary_resting_seconds: Option<u64>,
+    /// Times the primary was put to rest.
     pub email_failovers_since_boot: u64,
+    /// Emails the primary refused and the fallback sent.
+    pub emails_rerouted_since_boot: u64,
     /// `PUBLIC_URL`, base of the unsubscribe links on bulk email and of the
     /// Twilio and smsmode SMS status callbacks.
     pub public_url: Option<String>,
@@ -412,6 +415,10 @@ pub async fn digest(state: &Arc<AppState>, window: Duration) -> Result<Digest> {
             .map(|c| c.provider.clone()),
         email_primary_resting_seconds: state.email_breaker.open_for().map(|d| d.as_secs()),
         email_failovers_since_boot: state.email_breaker.trips(),
+        emails_rerouted_since_boot: match state.config.connectors.email_providers()[..] {
+            [primary, fallback] => crate::metrics::email_failovers(primary, fallback),
+            _ => 0,
+        },
         public_url: crate::unsubscribe::public_url(),
         smsmode_webhook_secret: state.config.connectors.smsmode_webhook_secret().is_some(),
     };
@@ -555,6 +562,21 @@ fn compute_findings(
             action:
                 "Nothing lost. Check the primary account: credit, daily and monthly limits, key."
                     .into(),
+        });
+    }
+    if let (Some(fallback), 1..) = (
+        &instance.email_fallback_provider,
+        instance.emails_rerouted_since_boot,
+    ) {
+        findings.push(Finding {
+            severity: "warning",
+            message: format!(
+                "{} email(s) refused by `{}` left through `{fallback}` since the start.",
+                instance.emails_rerouted_since_boot,
+                instance.email_provider.as_deref().unwrap_or("?")
+            ),
+            action: "Nothing lost. Check the primary account: key, sender domain verified, daily quota, suppression list."
+                .into(),
         });
     }
     findings.extend(missing_public_url(instance));
@@ -710,6 +732,7 @@ impl Digest {
                 email_fallback_provider: None,
                 email_primary_resting_seconds: None,
                 email_failovers_since_boot: 0,
+                emails_rerouted_since_boot: 0,
                 public_url: None,
                 smsmode_webhook_secret: false,
             },
@@ -1542,6 +1565,7 @@ mod tests {
             email_fallback_provider: None,
             email_primary_resting_seconds: None,
             email_failovers_since_boot: 0,
+            emails_rerouted_since_boot: 0,
             public_url: None,
             smsmode_webhook_secret: false,
         };
@@ -1609,6 +1633,7 @@ mod tests {
             email_fallback_provider: Some("smtp".into()),
             email_primary_resting_seconds: None,
             email_failovers_since_boot: 0,
+            emails_rerouted_since_boot: 0,
             public_url: Some("https://n.example.com".into()),
             smsmode_webhook_secret: false,
         };
@@ -1628,6 +1653,23 @@ mod tests {
         );
         assert_eq!(findings.len(), 1);
         assert!(findings[0].message.starts_with("All quiet: 12 sent"));
+
+        // A key or a domain refused by the primary, hidden by the fallback.
+        let rerouted = InstanceInfo {
+            emails_rerouted_since_boot: 3,
+            ..instance
+        };
+        let findings = compute_findings(
+            &rerouted,
+            &QueueState::default(),
+            &[],
+            &[],
+            &Deliverability::default(),
+            &[],
+            Duration::hours(24),
+        );
+        assert!(findings.iter().any(|f| f.severity == "warning"
+            && f.message == "3 email(s) refused by `resend` left through `smtp` since the start."));
     }
 
     #[test]
@@ -1648,6 +1690,7 @@ mod tests {
                 email_fallback_provider: None,
                 email_primary_resting_seconds: None,
                 email_failovers_since_boot: 0,
+                emails_rerouted_since_boot: 0,
                 public_url: public_url.map(str::to_string),
                 smsmode_webhook_secret: false,
             };
