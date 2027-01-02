@@ -173,8 +173,8 @@ impl RcsConnector {
                 .map(String::from)
         })
         .await?;
-        if let Some(why) = refused {
-            return Err(ProviderError::permanent("smsmode", why));
+        if let Some(refusal) = refused {
+            return Err(refusal);
         }
         info!(
             "RCS sent via smsmode to {}",

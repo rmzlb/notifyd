@@ -2,6 +2,7 @@ use super::{http_outcome, Channel, Connector, ProviderError, SendRequest, SendRe
 use crate::config::EmailConfig;
 use async_trait::async_trait;
 use serde_json::{json, Value};
+use std::time::Duration;
 use tracing::{info, warn};
 
 /// Maximum number of emails the Resend `/emails/batch` endpoint accepts
@@ -125,6 +126,16 @@ fn reply_to_value(metadata: &Value) -> Option<Value> {
     (!several.is_empty()).then(|| json!(several))
 }
 
+/// A provider that no longer answers must not hold the queue: the message
+/// goes to the fallback, or to a retry. 20 MB of files leave within a minute.
+pub fn http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .build()
+        .expect("email HTTP client")
+}
+
 // ─── Resend ─────────────────────────────────────────────────────────
 
 pub struct ResendConnector {
@@ -136,7 +147,7 @@ impl ResendConnector {
     pub fn new(config: EmailConfig) -> Self {
         Self {
             config,
-            client: reqwest::Client::new(),
+            client: http_client(),
         }
     }
 
@@ -310,7 +321,7 @@ impl AgentMailConnector {
     pub fn new(config: EmailConfig) -> Self {
         Self {
             config,
-            client: reqwest::Client::new(),
+            client: http_client(),
         }
     }
 }

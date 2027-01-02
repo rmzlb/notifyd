@@ -62,16 +62,21 @@ Job lifecycle (GET /v1/jobs/:id): pending -> processing -> sent | retry | failed
 - provider accepted: sent, provider + provider_message_id stored; the message content (subject, body, body_html, vars,
   url, attachments) is dropped from the job in the same write (content_redacted_at); cc, reply_to and tags stay.
   failed/cancelled jobs keep their content 7 days after the last attempt (manual retry), then it is dropped too.
-- 429 / 5xx / network with EMAIL_FALLBACK_PROVIDER: sent through the fallback immediately, primary rests EMAIL_FAILOVER_COOLDOWN_SECS (60)
+- 429 / 5xx / network with EMAIL_FALLBACK_PROVIDER: sent through the fallback immediately, primary rests EMAIL_FAILOVER_COOLDOWN_SECS (60);
+  a refusal by the fallback is then never final (retry)
+- any 4xx of Cloudflare with EMAIL_FALLBACK_PROVIDER: sent through the fallback immediately, the primary does not rest; failed if both refuse
+- a message only one of the two providers can carry (Cloudflare takes neither more than 25 MiB nor several reply_to) goes to the other one alone
 - 429: retry WITHOUT consuming an attempt; the whole channel pauses for Retry-After (priorities order the resume, they do not bypass the pause)
 - 5xx / timeout / network: retry with backoff 30s, 2min, 10min, 30min, 2h (+-20% jitter), failed after max_attempts (5)
 - other 4xx, invalid recipient, suppression list: failed immediately
-- after sent, provider feedback: Resend webhooks (email) and Twilio status callbacks (SMS, need PUBLIC_URL;
+- after sent, provider feedback: Resend webhooks or the Cloudflare queue (email: delivered -> delivered_at + job.delivered once;
+  bounced, or rejected/failed by Cloudflare -> bounced + job.bounced) and Twilio status callbacks (SMS, need PUBLIC_URL;
   POST /webhooks/twilio/status, X-Twilio-Signature, no API key). Twilio delivered -> delivered_at + job.delivered;
   undelivered|failed on a sent (or still processing) job -> bounced, bounced_at, error "twilio <ErrorCode>" + job.bounced;
   smsmode (SMS, need PUBLIC_URL and SMSMODE_WEBHOOK_SECRET; POST /webhooks/smsmode/status, X-Smsmode-256, no API key):
-  DELIVERED -> delivered_at + job.delivered; UNDELIVERABLE|UNDELIVERED -> bounced, bounced_at, error "smsmode <detail>" + job.bounced;
-  first terminal status wins; a job's events can arrive in any order, GET /v1/jobs/:id is the truth
+  DELIVERED -> delivered_at + job.delivered; UNDELIVERABLE|UNDELIVERED -> bounced, bounced_at, error "smsmode <detail>" + job.bounced
+  (with SMS_FALLBACK_PROVIDER, UNDELIVERABLE for SPAM, no route, credit or limit -> back to retry, sent once through the fallback, no job.bounced);
+  first terminal status wins; an outbound webhook not answered 2xx is posted again after 20 s, 2 min, 10 min; a job's events can arrive in any order, GET /v1/jobs/:id is the truth
 Worker claims jobs ORDER BY priority, scheduled_at: bulk never delays transactional.
 Jobs stuck in processing > 10 min (worker crash) are re-queued by a reaper (attempt consumed).
 POST /v1/batch takes "subscribers": [ids] OR "segment": {filter} (see SEGMENTS), accepts idempotency_key (declined per
@@ -314,6 +319,14 @@ DELETE /v1/workflows/runs/:id — Cancel a run
 
 ## PUSH TOKENS
 
+Private iOS alerts on a shared instance use APNS_PROJECTS_JSON and a project with push enabled.
+POST /v1/push/ios — Server registers subscriber_id from the session, installation_id (UUID), token
+(hexadecimal), topic (bundle), environment (production or sandbox), optional sound (boolean).
+DELETE /v1/push/ios — Revoke with subscriber_id and installation_id in the body before sign-out.
+POST /v1/push/ios/active — Body and result contain subscriber_ids (up to 500 candidates).
+The push channel delivers generic alerts to these installations, without message text or links.
+Refresh on launch. See docs/API.md and docs/CONNECTORS.md for isolation and expiry.
+
 POST /v1/push-tokens — Register push token
 Body: {"subscriber_id": "user-1", "token": "<device token>", "platform": "apns" | "fcm" | "web", "device_name": "iPhone"}
 Web Push subscriptions: {"subscriber_id", "endpoint", "p256dh", "auth"}. A subscriber may hold several tokens; a push
@@ -431,6 +444,7 @@ from_name = "My App"
 Env-only deployments (no TOML): EMAIL_PROVIDER, RESEND_API_KEY | CLOUDFLARE_ACCOUNT_ID + CLOUDFLARE_EMAIL_API_TOKEN (Cloudflare bounces/complaints: CLOUDFLARE_EMAIL_EVENTS_QUEUE_ID + CLOUDFLARE_QUEUES_API_TOKEN)
 | SMTP_HOST/SMTP_PORT/SMTP_USERNAME/SMTP_PASSWORD/SMTP_SECURITY | AGENTMAIL_API_KEY, EMAIL_FROM, EMAIL_FROM_NAME,
 SMS_PROVIDER (telnyx|twilio|smsmode) + SMS_FROM + TELNYX_API_KEY | TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN | SMSMODE_API_KEY (+ SMSMODE_WEBHOOK_SECRET),
+SMS_FALLBACK_PROVIDER + SMS_FALLBACK_FROM (second SMS provider: outage, 429, credit, limit, key, route),
 WORKER_MAX_ATTEMPTS, EMAIL_RATE_PER_SEC, SMS_RATE_PER_SEC, WHATSAPP_RATE_PER_SEC, PUSH_RATE_PER_SEC, RATE_LIMIT_PAUSE_SECS.
 Metrics: GET /v1/metrics (JSON) and GET /v1/metrics/prometheus (text), admin key as x-api-key or Bearer.
 

@@ -35,10 +35,22 @@ verified at both providers.
 When the primary answers 429, 5xx or fails at the network level, the message
 goes out through the fallback **in the same worker tick** and a breaker
 opens: for `EMAIL_FAILOVER_COOLDOWN_SECS` (60) every email uses the fallback,
-then the primary is tried again. Permanent errors (bad address, unverified
-sender) never fail over: they would fail at any provider. Metrics:
-`notifyd_email_failovers_total{from,to,outcome}`; the digest reports the
-breaker state and suggests a fallback when none is configured.
+then the primary is tried again. The fallback does not have the last word
+there: its refusal leaves the job to `retry`, for the primary to answer.
+
+Any other refusal by Cloudflare (4xx: account, sender domain, its own
+suppression list, a header it does not allow) is about Cloudflare, not about
+the message: the fallback sends it at once and the primary does not rest. Both
+refusing, the job is `failed`. A refusal by Resend (bad address, unverified
+sender) does not fail over.
+
+A message only one provider can carry goes to that one alone, whichever is the
+primary: Cloudflare takes neither more than 25 MiB nor several reply
+addresses, so several `reply_to` are accepted as soon as `resend` is primary
+or fallback. A provider silent for 60 seconds counts as a network failure.
+Metrics: `notifyd_email_failovers_total{from,to,outcome}`; the digest reports
+the breaker state, warns about emails the primary refused and the fallback
+sent, and suggests a fallback when none is configured.
 
 ## SMS — `SMS_PROVIDER`
 
@@ -63,13 +75,43 @@ created). A sender is at most 11 characters, an E.164 number written without
 its `+`; a longer one is refused at enqueue. Nobody can answer an
 alphanumeric sender: for replies, send from a number smsmode rents you or from
 the channel's short code (`36034`), which smsmode shows as one of its shared
-short codes (38047, 38164…, not always the same one).
+short codes (38047, 38164…, not always the same one). With `SMS_FROM` set to
+that short code, every message leaves from it whatever `sms.from` says: a
+reply comes back on no other sender.
 smsmode reads a text as GSM 7-bit and silently replaces what that alphabet
 lacks (`’` becomes `'`, an emoji `?`), so notifyd sends any text outside
 GSM 03.38 as `UNICODE` (70 characters per part instead of 160), as Twilio
 does on its own. The job id is the message's `refClient`: smsmode copies it
 onto the replies to that message, so a project receiving them (channel
 webhook « Réception de SMS (MO) ») can tell which notifyd job was answered.
+
+### Failover — `SMS_FALLBACK_PROVIDER`
+
+A second SMS provider, with its own variables exactly as if it were primary,
+and `SMS_FALLBACK_FROM`, the sender it uses when the message names none in
+`sms.from` (senders are the provider's own). Named without its sender or its
+credentials, it stops the start.
+
+A message goes out through the fallback in the same worker tick when the
+primary answers 429 or 5xx or fails at the network level, and when smsmode
+refuses the account rather than the message: `401`, `402`, `403`, or a `201`
+already `UNDELIVERABLE` with `INSUFFICIENT_CREDIT`, `DAILY_LIMIT_EXCEEDED`,
+`ORGANISATION_MONTHLY_LIMIT_EXCEEDED`, `ROUTE_NOT_AVAILABLE` or `SPAM` (how
+smsmode refuses a link whose domain it has not whitelisted). It never does for
+`INVALID_PHONE_NUMBER` or `BLACKLISTED`. There is no breaker; each message asks
+the primary first.
+
+smsmode often accepts a message and gives those same reasons a moment later, in
+its delivery report. An `UNDELIVERABLE` report with one of them puts the job
+back in the queue (`retry`, `refused_message_id` set) and the worker sends it
+through the fallback only, once; `job.bounced` does not fire, and the
+fallback's own receipt or failure ends the job. `UNDELIVERED` (the phone never
+took it) still bounces the job. This needs `PUBLIC_URL` and
+`SMSMODE_WEBHOOK_SECRET`, like the reports. It also needs the text: with a
+fallback set, a job smsmode accepted keeps its content until its report, else
+until the hourly sweep past ten minutes (`src/sms_relay.rs`). Metric:
+`notifyd_sms_failovers_total{from,to,outcome}`; the digest warns as soon as one
+SMS left through the fallback.
 
 ### Delivery status (Twilio)
 
@@ -112,7 +154,7 @@ records them with the same rules as Twilio's:
 | smsmode `status.value` | Job | Webhook event |
 |---|---|---|
 | `DELIVERED` | `delivered_at` stamped, status unchanged (`sent`) | `job.delivered` |
-| `UNDELIVERABLE`, `UNDELIVERED` | the job turns `bounced`: `error` = `smsmode <status.detail>` (e.g. `smsmode SPAM`, `smsmode INSUFFICIENT_CREDIT`), or `smsmode <status.value>` without a detail | `job.bounced` |
+| `UNDELIVERABLE`, `UNDELIVERED` | unless it leaves again through the fallback (above), the job turns `bounced`: `error` = `smsmode <status.detail>` (e.g. `smsmode SPAM`, `smsmode INSUFFICIENT_CREDIT`), or `smsmode <status.value>` without a detail | `job.bounced` |
 | `SCHEDULED`, `ENROUTE` | unchanged | none |
 
 A send smsmode answers `201` with a message already `UNDELIVERABLE` or
@@ -191,6 +233,31 @@ job payload: `{"whatsapp": {"template": {...}}}`.
 `VAPID_SUBJECT` (`mailto:…`) for browsers; `FCM_SERVER_KEY` for FCM legacy.
 A subscription the push service rejects permanently (404/410, bad request) is
 deleted, so it stops failing every send. Pacing `PUSH_RATE_PER_SEC` (50).
+
+## Private iOS alerts
+
+For shared instances, set `APNS_PROJECTS_JSON` in the deployment secret store.
+Its value is a JSON object keyed by authenticated project ID. Each value is an
+array of objects with these fields.
+
+| Field | Meaning |
+|---|---|
+| `topic` | Bundle ID signed for this application |
+| `sandbox` | Boolean, true for the development APNs environment and false for distribution |
+| `key_id` | Apple key ID |
+| `team_id` | Developer team that owns the bundle |
+| `private_key_pem` | Contents of the corresponding .p8 file including the PEM lines |
+
+The TOML equivalent is one `[[connectors.apns_projects."<project>"]]` table per
+environment. The same topic and environment can belong to only one project.
+Provide matching credentials for each environment in use. Leave the legacy
+single-topic settings below unset. Enable the project's `push` channel and
+apply the additive migrations before enabling clients.
+
+Use [the installation API](API.md#private-ios-alerts) to enroll these devices.
+The lock screen carries a generic French alert. The app opens its authenticated
+inbox. Apple receives no sender, message body, record link or routing data.
+Web Push and FCM keep their own message formats and configuration.
 
 ## APNs (iOS, native)
 

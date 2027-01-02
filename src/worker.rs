@@ -1,3 +1,5 @@
+mod ios;
+
 use crate::{
     connectors::{
         email::create_email_connector, in_app::InAppConnector, sms::SmsConnector, Channel,
@@ -105,14 +107,14 @@ async fn process_batch(state: &Arc<AppState>) -> Result<()> {
     tx.commit().await?;
 
     // Plain emails go through the connector's batch path (one provider call
-    // for up to `batch_max` messages); emails with attachments and every
-    // other channel dispatch one by one, a few in flight at a time.
+    // for up to `batch_max` messages); those not every provider carries and
+    // every other channel dispatch one by one, a few in flight at a time.
     let (email_jobs, mut other_jobs): (Vec<_>, Vec<_>) =
         jobs.into_iter().partition(|j| j.channel == "email");
-    let (email_batch_jobs, email_attachment_jobs): (Vec<_>, Vec<_>) = email_jobs
+    let (email_batch_jobs, single_email_jobs): (Vec<_>, Vec<_>) = email_jobs
         .into_iter()
-        .partition(|j| !job_has_attachments(j));
-    other_jobs.extend(email_attachment_jobs);
+        .partition(|j| !leaves_alone(&j.payload));
+    other_jobs.extend(single_email_jobs);
 
     if !email_batch_jobs.is_empty() {
         process_email_batch(state, email_batch_jobs).await;
@@ -208,7 +210,7 @@ async fn process_email_batch(state: &Arc<AppState>, jobs: Vec<Job>) {
         return;
     }
 
-    let (connector, fallback) = email_connectors(state, config);
+    let (connector, fallback) = email_connectors(state, config, None);
     let chunk_size = connector.batch_max().max(1);
     for chunk in prepared.chunks(chunk_size) {
         // One provider request per chunk: one token.
@@ -286,40 +288,80 @@ async fn finalize_sent_batch(
     info!("{} job(s) sent via {}", sent.len(), sent[0].1.provider);
 }
 
-/// Primary and fallback email connectors. While the breaker is open the
-/// fallback takes the primary's seat, so nothing waits on a provider that
-/// just told us to stop.
+/// The email connectors of one message, or of messages without files
+/// (`failover::seats`).
 fn email_connectors(
     state: &Arc<AppState>,
     primary: crate::config::EmailConfig,
+    req: Option<&SendRequest>,
 ) -> (Box<dyn Connector>, Option<Box<dyn Connector>>) {
-    let fallback_cfg = state.config.connectors.email_fallback.clone();
-    match fallback_cfg {
-        Some(fb) if state.email_breaker.is_open() => {
-            info!(
-                "Email primary provider resting ({:?} left) — sending through fallback {}",
-                state.email_breaker.open_for().unwrap_or_default(),
-                fb.provider
-            );
-            (create_email_connector(fb), None)
-        }
-        Some(fb) => (
-            create_email_connector(primary),
-            Some(create_email_connector(fb)),
-        ),
-        None => (create_email_connector(primary), None),
+    let fallback = state.config.connectors.email_fallback.clone();
+    let resting = fallback.is_some() && state.email_breaker.is_open();
+    if resting {
+        info!(
+            "Email primary provider resting ({:?} left)",
+            state.email_breaker.open_for().unwrap_or_default()
+        );
     }
-}
-
-fn should_fail_over(result: &SendResult) -> bool {
-    matches!(
-        result,
-        Err(e) if matches!(e.kind, ProviderErrorKind::Transient | ProviderErrorKind::RateLimited { .. })
+    crate::failover::seats(
+        create_email_connector(primary),
+        fallback.map(create_email_connector),
+        resting,
+        req,
     )
 }
 
-/// Re-send through `fallback` every request the primary refused for a
-/// transient reason. Trips the breaker on the first such refusal.
+fn should_fail_over(result: &SendResult) -> bool {
+    matches!(result, Err(e) if e.other_provider || crate::failover::rests(e))
+}
+
+/// One SMS through `primary`, else through `fallback` when the primary cannot
+/// take it. No breaker: SMS leave one by one, and asking the primary again
+/// costs one request. With both refusing, the fallback's answer decides.
+/// A message the primary took and refused in its report (sms_relay.rs) is
+/// never offered to it again.
+async fn send_sms(
+    primary: &dyn Connector,
+    fallback: Option<&dyn Connector>,
+    refused_after_accepting: bool,
+    req: &SendRequest,
+) -> SendResult {
+    let first = if refused_after_accepting {
+        Err(ProviderError::other_provider(
+            primary.provider(),
+            "refused in its delivery report",
+        ))
+    } else {
+        timed_send(primary, req).await
+    };
+    let (Some(fallback), Err(why)) = (fallback.filter(|_| should_fail_over(&first)), &first) else {
+        return first;
+    };
+    warn!(
+        "SMS failover: refused by {} ({}), sending through {}",
+        primary.provider(),
+        why.kind_label(),
+        fallback.provider()
+    );
+    let second = timed_send(fallback, req).await;
+    let outcome = if second.is_ok() { "sent" } else { "failed" };
+    metrics::record_sms_failover(primary.provider(), fallback.provider(), outcome);
+    second
+}
+
+async fn timed_send(connector: &dyn Connector, req: &SendRequest) -> SendResult {
+    let started = Instant::now();
+    let result = connector.send(req).await;
+    metrics::observe_latency(
+        connector.channel().as_str(),
+        connector.provider(),
+        started.elapsed().as_secs_f64(),
+    );
+    result
+}
+
+/// Re-send through `fallback` every request the primary refused and another
+/// provider may take. The primary rests when it is the one in trouble.
 async fn failover_results(
     state: &Arc<AppState>,
     primary: &dyn Connector,
@@ -336,17 +378,26 @@ async fn failover_results(
     if to_retry.is_empty() {
         return results;
     }
-    let cooldown =
-        std::time::Duration::from_secs(state.config.worker.pacing.failover_cooldown_secs.max(1));
-    state.email_breaker.trip(cooldown);
-    warn!(
-        "Email failover: {} message(s) refused by {} — sending through {}, primary rests {:?}",
-        to_retry.len(),
-        primary.provider(),
-        fallback.provider(),
-        cooldown
-    );
+    let in_trouble = results
+        .iter()
+        .any(|result| matches!(result, Err(e) if crate::failover::rests(e)));
+    if in_trouble {
+        let seconds = state.config.worker.pacing.failover_cooldown_secs.max(1);
+        state
+            .email_breaker
+            .trip(std::time::Duration::from_secs(seconds));
+    }
     for i in to_retry {
+        let Err(refusal) = results[i].clone() else {
+            continue;
+        };
+        warn!(
+            "Email failover: refused by {} ({}), sending through {}{}",
+            primary.provider(),
+            refusal.message,
+            fallback.provider(),
+            if in_trouble { ", primary rests" } else { "" }
+        );
         state.pacer.acquire("email").await;
         let started = Instant::now();
         let second = fallback.send(&reqs[i]).await;
@@ -359,9 +410,7 @@ async fn failover_results(
         metrics::record_failover(primary.provider(), fallback.provider(), outcome);
         match second {
             Ok(delivery) => results[i] = Ok(delivery),
-            // Both refused: keep the fallback's answer (it is the fresher
-            // one); the normal retry policy applies to it.
-            Err(err) => results[i] = Err(err),
+            Err(second) => results[i] = Err(crate::failover::after_both(&refusal, second)),
         }
     }
     results
@@ -455,7 +504,11 @@ pub(crate) async fn mark_sent_batch(
 async fn finalize_job_result(state: &Arc<AppState>, job: &Job, result: SendResult) {
     let new_status = match result {
         Ok(delivery) => {
-            if let Err(e) = mark_sent(&state.pool, job.id, &delivery).await {
+            // The text may still be needed: see sms_relay.rs.
+            let keep_content = job.channel == "sms"
+                && delivery.provider == "smsmode"
+                && state.config.connectors.relays_refused_sms();
+            if let Err(e) = mark_sent(&state.pool, job.id, &delivery, keep_content).await {
                 error!("Failed to mark job {} as sent: {}", job.id, e);
                 return;
             }
@@ -569,11 +622,14 @@ async fn finalize_job_result(state: &Arc<AppState>, job: &Job, result: SendResul
 /// cleared: the job now stands for the message just sent.
 ///
 /// The same write drops the message content from the payload (migration
-/// 026, src/redaction.rs): nothing reads it after the provider has it.
+/// 026, src/redaction.rs): nothing reads it after the provider has it, unless
+/// `keep_content` says a report still to come may need it (sms_relay.rs). When
+/// that report already put the job back in the queue, nothing is written.
 pub(crate) async fn mark_sent(
     pool: &sqlx::PgPool,
     job_id: uuid::Uuid,
     delivery: &Delivery,
+    keep_content: bool,
 ) -> Result<()> {
     sqlx::query(
         "UPDATE jobs SET
@@ -581,12 +637,14 @@ pub(crate) async fn mark_sent(
              error = CASE WHEN status = 'bounced' AND provider_message_id = $3 THEN error END,
              bounced_at = CASE WHEN status = 'bounced' AND provider_message_id = $3 THEN bounced_at END,
              sent_at = now(), provider = $2, provider_message_id = $3,
-             payload = redact_job_payload(payload)
-         WHERE id = $1",
+             payload = CASE WHEN $4 AND status = 'processing' AND delivered_at IS NULL
+                            THEN payload ELSE redact_job_payload(payload) END
+         WHERE id = $1 AND (refused_message_id IS NULL OR refused_message_id IS DISTINCT FROM $3)",
     )
     .bind(job_id)
     .bind(delivery.provider)
     .bind(&delivery.provider_message_id)
+    .bind(keep_content)
     .execute(pool)
     .await?;
     Ok(())
@@ -1192,7 +1250,7 @@ async fn dispatch_job(state: &Arc<AppState>, job: &Job) -> SendResult {
             let config = state.config.connectors.email.as_ref().ok_or_else(|| {
                 ProviderError::permanent("none", "email connector not configured")
             })?;
-            let (primary, fallback) = email_connectors(state, config.clone());
+            let (primary, fallback) = email_connectors(state, config.clone(), Some(&req));
             state.pacer.acquire("email").await;
             let started = Instant::now();
             let first = primary.send(&req).await;
@@ -1217,7 +1275,20 @@ async fn dispatch_job(state: &Arc<AppState>, job: &Job) -> SendResult {
                 state.config.connectors.sms.as_ref().ok_or_else(|| {
                     ProviderError::permanent("none", "SMS connector not configured")
                 })?;
-            Box::new(SmsConnector::new(config.clone()))
+            let fallback = state
+                .config
+                .connectors
+                .sms_fallback
+                .clone()
+                .map(SmsConnector::new);
+            state.pacer.acquire("sms").await;
+            return send_sms(
+                &SmsConnector::new(config.clone()),
+                fallback.as_ref().map(|c| c as &dyn Connector),
+                job.refused_message_id.is_some(),
+                &req,
+            )
+            .await;
         }
         Some(Channel::Rcs) => {
             let config =
@@ -1261,7 +1332,11 @@ async fn dispatch_job(state: &Arc<AppState>, job: &Job) -> SendResult {
 /// Push fans out to every registered token of the subscriber. The job is
 /// accepted when at least one token accepted it; a token that the push
 /// service rejects permanently is dropped so it stops failing every send.
-async fn dispatch_push(state: &Arc<AppState>, job: &Job, req: SendRequest) -> SendResult {
+pub(crate) async fn dispatch_push(
+    state: &Arc<AppState>,
+    job: &Job,
+    req: SendRequest,
+) -> SendResult {
     let Some(sub_id) = &job.subscriber_id else {
         return Err(ProviderError::permanent(
             "web-push",
@@ -1282,12 +1357,9 @@ async fn dispatch_push(state: &Arc<AppState>, job: &Job, req: SendRequest) -> Se
     .await
     .map_err(|e| ProviderError::transient("database", e.to_string()))?;
 
+    let ios_result = ios::deliver(state, job).await;
     if tokens.is_empty() {
-        warn!(
-            "No push tokens for subscriber {} in project {}",
-            sub_id, job.project_id
-        );
-        return Ok(Delivery::new("skipped", None));
+        return ios_result.unwrap_or_else(|| Ok(Delivery::new("skipped", None)));
     }
 
     // Web Push / FCM share one connector; APNs device tokens go to Apple
@@ -1305,14 +1377,19 @@ async fn dispatch_push(state: &Arc<AppState>, job: &Job, req: SendRequest) -> Se
         None => None,
     };
     if web_or_fcm.is_none() && apns.is_none() {
-        return Err(ProviderError::permanent(
-            "none",
-            "push connector not configured",
-        ));
+        return ios_result.unwrap_or_else(|| {
+            Err(ProviderError::permanent(
+                "none",
+                "push connector not configured",
+            ))
+        });
     }
 
-    let mut accepted: Option<Delivery> = None;
-    let mut last_error: Option<ProviderError> = None;
+    let (mut accepted, mut last_error) = match ios_result {
+        Some(Ok(delivery)) => (Some(delivery), None),
+        Some(Err(err)) => (None, Some(err)),
+        None => (None, None),
+    };
     for token in tokens {
         let mut push_req = req.clone();
         let is_apns = token.platform.eq_ignore_ascii_case("apns");
@@ -1438,15 +1515,15 @@ fn is_transactional(payload: &Value) -> bool {
         .unwrap_or(false)
 }
 
-/// True when an email job carries a non-empty `attachments` array in its
-/// payload. Such jobs must NOT go through Resend's `/emails/batch`
-/// (which rejects attachments) — the worker routes them to single-send.
-fn job_has_attachments(job: &Job) -> bool {
-    job.payload
+/// True for an email with attachments, which Resend's `/emails/batch`
+/// rejects, or several reply addresses, which a fallback may not carry: the
+/// worker sends it on its own.
+fn leaves_alone(payload: &Value) -> bool {
+    payload
         .get("attachments")
-        .and_then(|v| v.as_array())
-        .map(|a| !a.is_empty())
-        .unwrap_or(false)
+        .and_then(Value::as_array)
+        .is_some_and(|files| !files.is_empty())
+        || payload.get("reply_to").is_some_and(Value::is_array)
 }
 
 /// Inline subject/body/body_html from the request, with `{{vars}}` filled in
@@ -1596,6 +1673,25 @@ mod tests {
         }
     }
 
+    /// In a batch, the fallback would drop the second reply address.
+    #[test]
+    fn an_email_not_every_provider_carries_leaves_alone() {
+        for (payload, alone) in [
+            (serde_json::json!({"reply_to": "a@example.com"}), false),
+            (serde_json::json!({"attachments": []}), false),
+            (
+                serde_json::json!({"attachments": [{"content": "QUJD"}]}),
+                true,
+            ),
+            (
+                serde_json::json!({"reply_to": ["a@example.com", "b@example.com"]}),
+                true,
+            ),
+        ] {
+            assert_eq!(leaves_alone(&payload), alone, "{payload}");
+        }
+    }
+
     #[test]
     fn only_transient_and_rate_limited_fail_over() {
         assert!(should_fail_over(&Err(ProviderError::transient(
@@ -1609,6 +1705,116 @@ mod tests {
         ))));
         assert!(!should_fail_over(&Err(ProviderError::suppressed("bounce"))));
         assert!(!should_fail_over(&Ok(Delivery::new("resend", None))));
+    }
+
+    /// Answers what the test gives it and counts the calls; no network.
+    struct Scripted {
+        provider: &'static str,
+        answer: SendResult,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Scripted {
+        fn new(provider: &'static str, answer: SendResult) -> Self {
+            Self {
+                provider,
+                answer,
+                calls: Default::default(),
+            }
+        }
+        fn calls(&self) -> usize {
+            self.calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Connector for Scripted {
+        fn channel(&self) -> Channel {
+            Channel::Sms
+        }
+        fn provider(&self) -> &'static str {
+            self.provider
+        }
+        async fn send(&self, _: &SendRequest) -> SendResult {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.answer.clone()
+        }
+    }
+
+    /// How the SMS fallback can fail: an SMS lost while the fallback could
+    /// send it, the same SMS sent twice, or a refused person reached anyway.
+    #[tokio::test]
+    async fn an_sms_leaves_once_through_the_fallback_only_when_the_primary_cannot_take_it() {
+        let req = SendRequest {
+            recipient: "+33639980000".into(),
+            subject: None,
+            body: "hello".into(),
+            body_html: None,
+            from_email: None,
+            from_name: None,
+            metadata: serde_json::json!({}),
+        };
+        let twilio = || Scripted::new("twilio", Ok(Delivery::new("twilio", Some("SM1".into()))));
+        for refused in [
+            ProviderError::other_provider("smsmode", "INSUFFICIENT_CREDIT"),
+            ProviderError::transient("smsmode", "HTTP 503"),
+            ProviderError::rate_limited("smsmode", None, "HTTP 429"),
+        ] {
+            let (primary, fallback) = (Scripted::new("smsmode", Err(refused)), twilio());
+            let sent = send_sms(&primary, Some(&fallback), false, &req).await;
+            assert_eq!(sent.expect("sent").provider, "twilio");
+            assert_eq!((primary.calls(), fallback.calls()), (1, 1));
+        }
+
+        let accepted = Scripted::new("smsmode", Ok(Delivery::new("smsmode", None)));
+        let blacklisted = Scripted::new(
+            "smsmode",
+            Err(ProviderError::permanent("smsmode", "BLACKLISTED")),
+        );
+        for primary in [accepted, blacklisted] {
+            let fallback = twilio();
+            let result = send_sms(&primary, Some(&fallback), false, &req).await;
+            assert_eq!(result.is_ok(), primary.answer.is_ok());
+            assert_eq!(fallback.calls(), 0);
+        }
+
+        // Without a fallback, the primary's own answer decides.
+        let down = Scripted::new("smsmode", Err(ProviderError::transient("smsmode", "503")));
+        let error = send_sms(&down, None, false, &req)
+            .await
+            .expect_err("refused");
+        assert_eq!(error.kind, ProviderErrorKind::Transient);
+    }
+
+    /// smsmode accepted the message, then refused it in its report: asking it
+    /// again would loop.
+    #[tokio::test]
+    async fn a_relayed_sms_is_never_offered_to_the_primary_again() {
+        let req = SendRequest {
+            recipient: "+33639980000".into(),
+            subject: None,
+            body: "hello".into(),
+            body_html: None,
+            from_email: None,
+            from_name: None,
+            metadata: serde_json::json!({}),
+        };
+        let accepting = || Scripted::new("smsmode", Ok(Delivery::new("smsmode", None)));
+        let (primary, fallback) = (
+            accepting(),
+            Scripted::new("twilio", Ok(Delivery::new("twilio", Some("SM1".into())))),
+        );
+        let sent = send_sms(&primary, Some(&fallback), true, &req).await;
+        assert_eq!(sent.expect("sent").provider, "twilio");
+        assert_eq!((primary.calls(), fallback.calls()), (0, 1));
+
+        // The fallback was removed meanwhile: the job fails, nothing leaves.
+        let primary = accepting();
+        let error = send_sms(&primary, None, true, &req)
+            .await
+            .expect_err("refused");
+        assert_eq!(error.kind, ProviderErrorKind::Permanent);
+        assert_eq!(primary.calls(), 0);
     }
 
     #[test]

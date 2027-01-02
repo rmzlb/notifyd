@@ -5,6 +5,7 @@ use serde_json::json;
 use sha2::Sha256;
 use sqlx::PgPool;
 use std::net::IpAddr;
+use std::time::Duration;
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -128,7 +129,9 @@ pub async fn projects_with_webhooks(
     })
 }
 
-/// Fire webhooks for a project event. Called via tokio::spawn (fire-and-forget).
+/// Fire webhooks for a project event. Called via tokio::spawn
+/// (fire-and-forget): it lasts until each receiver took the event or ran out
+/// of calls.
 pub async fn fire_webhooks(
     pool: &PgPool,
     project_id: &str,
@@ -158,40 +161,72 @@ pub async fn fire_webhooks(
     });
     let body = serde_json::to_string(&payload)?;
 
-    let client = http_client();
+    futures::future::join_all(webhooks.iter().map(|(id, url, secret)| {
+        let signature = sign_payload(secret, &body);
+        let body = &body;
+        until_taken(&RETRY_AFTER, move || {
+            let signature = signature.clone();
+            async move { post(*id, url, &signature, body, event).await }
+        })
+    }))
+    .await;
+    Ok(())
+}
 
-    for (wh_id, url, secret) in webhooks {
-        let validated_url = match validate_outbound_url(&url, false).await {
-            Ok(u) => u,
-            Err(reason) => {
-                warn!("Webhook {} blocked by SSRF policy: {}", wh_id, reason);
-                continue;
-            }
-        };
-        let signature = sign_payload(&secret, &body);
-        let resp = client
-            .post(validated_url)
-            .header("Content-Type", "application/json")
-            .header("X-Notifyd-Signature", &signature)
-            .body(body.clone())
-            .send()
-            .await;
+/// Waits between two calls of a receiver that did not take an event: its
+/// restart, then a short outage. Kept in memory: an event still waiting when
+/// notifyd stops is lost, and the job stays the source of truth.
+const RETRY_AFTER: [Duration; 3] = [
+    Duration::from_secs(20),
+    Duration::from_secs(120),
+    Duration::from_secs(600),
+];
 
-        // The id, never the URL: a receiver URL often embeds its own secret.
-        match resp {
-            Ok(r) if r.status().is_success() => {
-                info!("Webhook {} fired for {}", wh_id, event);
-            }
-            Ok(r) => {
-                warn!("Webhook {} returned {}", wh_id, r.status());
-            }
-            Err(e) => {
-                warn!("Webhook {} failed: {}", wh_id, e.without_url());
-            }
+/// Calls `attempt` until it succeeds, once more after each of `waits`.
+async fn until_taken<F>(waits: &[Duration], attempt: impl Fn() -> F)
+where
+    F: std::future::Future<Output = bool>,
+{
+    for wait in waits {
+        if attempt().await {
+            return;
+        }
+        tokio::time::sleep(*wait).await;
+    }
+    attempt().await;
+}
+
+/// One call; true when the receiver took the event, or can never be called.
+async fn post(id: Uuid, url: &str, signature: &str, body: &str, event: &str) -> bool {
+    let url = match validate_outbound_url(url, false).await {
+        Ok(url) => url,
+        Err(reason) => {
+            warn!("Webhook {} blocked by SSRF policy: {}", id, reason);
+            return true;
+        }
+    };
+    let response = http_client()
+        .post(url)
+        .header("Content-Type", "application/json")
+        .header("X-Notifyd-Signature", signature)
+        .body(body.to_string())
+        .send()
+        .await;
+    // The id, never the URL: a receiver URL often embeds its own secret.
+    match response {
+        Ok(r) if r.status().is_success() => {
+            info!("Webhook {} fired for {}", id, event);
+            true
+        }
+        Ok(r) => {
+            warn!("Webhook {} returned {}", id, r.status());
+            false
+        }
+        Err(e) => {
+            warn!("Webhook {} failed: {}", id, e.without_url());
+            false
         }
     }
-
-    Ok(())
 }
 
 fn sign_payload(secret: &str, body: &str) -> String {
@@ -199,4 +234,26 @@ fn sign_payload(secret: &str, body: &str) -> String {
         HmacSha256::new_from_slice(secret.as_bytes()).expect("HMAC can take key of any size");
     mac.update(body.as_bytes());
     hex::encode(mac.finalize().into_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A receiver that restarts hears the event later, once; one that never
+    /// answers is left alone in the end.
+    #[tokio::test]
+    async fn an_event_is_posted_until_it_is_taken() {
+        for (taken_at, calls) in [(1, 1), (3, 3), (4, 4), (9, 4)] {
+            let count = AtomicUsize::new(0);
+            until_taken(&[Duration::ZERO; 3], || {
+                let call = count.fetch_add(1, Ordering::SeqCst) + 1;
+                async move { call == taken_at }
+            })
+            .await;
+            let made = count.load(Ordering::SeqCst);
+            assert_eq!(made, calls, "taken at call {taken_at}");
+        }
+    }
 }

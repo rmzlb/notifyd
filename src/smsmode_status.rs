@@ -8,7 +8,8 @@
 //! outcome on the job (sms_status.rs): `DELIVERED` delivers it,
 //! `UNDELIVERABLE` / `UNDELIVERED` bounce it with
 //! `error = "smsmode <detail>"` (e.g. `smsmode SPAM`), every other status
-//! (`SCHEDULED`, `ENROUTE`) changes nothing.
+//! (`SCHEDULED`, `ENROUTE`) changes nothing. With a fallback provider, a
+//! refusal that is smsmode's own queues the job again instead (sms_relay.rs).
 //!
 //! smsmode signs the raw body with HMAC-SHA256 under the secret set in its
 //! interface (Paramètres > Webhooks) and sends `X-Smsmode-256:
@@ -19,6 +20,7 @@
 
 #[cfg(test)]
 use crate::config::SmsConfig;
+use crate::connectors::sms::smsmode_refusal_is_its_own;
 use crate::sms_status::Report;
 use crate::AppState;
 use axum::{
@@ -105,6 +107,12 @@ fn report(value: &str, detail: Option<&str>) -> Report {
     }
 }
 
+/// Whether another provider may carry what this report refuses. `UNDELIVERED`
+/// is not a refusal: smsmode tried, the phone never took it.
+fn another_provider_may_send(value: &str, detail: Option<&str>) -> bool {
+    value == "UNDELIVERABLE" && smsmode_refusal_is_its_own(detail.map(str::trim))
+}
+
 /// `smsmode <detail>` (smsmode's reason, e.g. `SPAM`, `INVALID_PHONE_NUMBER`),
 /// or `smsmode <status>` when the report gives no well-formed reason.
 fn bounce_error(value: &str, detail: Option<&str>) -> String {
@@ -184,7 +192,25 @@ pub async fn status_callback(
         return Ok(StatusCode::OK);
     };
 
-    let report = report(&status.value, status.detail.as_deref());
+    let not_recorded = |e: sqlx::Error| {
+        error!("smsmode status callback for job {job_id} not recorded: {e}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    let detail = status.detail.as_deref();
+    if state.config.connectors.relays_refused_sms()
+        && another_provider_may_send(&status.value, detail)
+    {
+        let error = bounce_error(&status.value, detail);
+        if crate::sms_relay::relay(&state.pool, job_id, &callback.message_id, &error)
+            .await
+            .map_err(not_recorded)?
+        {
+            warn!("Job {job_id} refused after acceptance ({error}): sending through the fallback");
+            return Ok(StatusCode::OK);
+        }
+    }
+
+    let report = report(&status.value, detail);
     let changed = crate::sms_status::record(
         &state.pool,
         "smsmode",
@@ -193,10 +219,7 @@ pub async fn status_callback(
         &report,
     )
     .await
-    .map_err(|e| {
-        error!("smsmode status callback for job {job_id} not recorded: {e}");
-        StatusCode::INTERNAL_SERVER_ERROR
-    })?;
+    .map_err(not_recorded)?;
     crate::sms_status::announce(&state, job_id, changed);
     Ok(StatusCode::OK)
 }
@@ -312,6 +335,37 @@ mod tests {
                 report(value, Some("DELIVERED_TO_NETWORK")),
                 Report::Pending,
                 "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_what_another_provider_can_carry_is_relayed() {
+        for detail in [
+            "SPAM",
+            "ROUTE_NOT_AVAILABLE",
+            "INSUFFICIENT_CREDIT",
+            "DAILY_LIMIT_EXCEEDED",
+            "ORGANISATION_MONTHLY_LIMIT_EXCEEDED",
+        ] {
+            assert!(
+                another_provider_may_send("UNDELIVERABLE", Some(detail)),
+                "{detail}"
+            );
+        }
+        // The number, the person, or a phone smsmode did try to reach.
+        for (value, detail) in [
+            ("UNDELIVERABLE", Some("INVALID_PHONE_NUMBER")),
+            ("UNDELIVERABLE", Some("BLACKLISTED")),
+            ("UNDELIVERABLE", None),
+            ("UNDELIVERED", Some("EXPIRED")),
+            ("UNDELIVERED", None),
+            ("DELIVERED", None),
+            ("ENROUTE", Some("DELIVERED_TO_NETWORK")),
+        ] {
+            assert!(
+                !another_provider_may_send(value, detail),
+                "{value} {detail:?}"
             );
         }
     }

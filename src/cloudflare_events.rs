@@ -104,6 +104,31 @@ pub fn decode_body(body: &str, _content_type: Option<&str>) -> Result<Value, Str
     serde_json::from_slice(&bytes).map_err(|_| "message body is not JSON".to_string())
 }
 
+/// Why an event says the message did not arrive; nothing for a delivery.
+pub fn failure_reason(event: &Value) -> Option<String> {
+    let text = |pointer: &str| {
+        event
+            .pointer(pointer)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+    };
+    if let Some(reason) = text("/payload/rejection/reason") {
+        return Some(match text("/payload/rejection/detail") {
+            Some(detail) => format!("{reason}: {detail}"),
+            None => reason.to_string(),
+        });
+    }
+    let status = text("/payload/delivery/status");
+    text("/payload/bounce/reason")
+        .or_else(|| text("/payload/failure/reason"))
+        .or_else(|| {
+            text("/payload/delivery/smtpResponse")
+                .filter(|_| status.is_some_and(|s| s != "delivered"))
+        })
+        .map(str::to_string)
+}
+
 pub fn parse_event(event: Value) -> Result<EmailEvent, String> {
     let kind = event
         .get("type")
@@ -132,9 +157,7 @@ pub fn parse_event(event: Value) -> Result<EmailEvent, String> {
             // Cloudflare also sends `bounced` when temporary retries run out
             // (type "soft"): only "hard" proves the address is dead.
             let label = text("/payload/bounce/type").unwrap_or_else(|| "unknown".to_string());
-            let reason = text("/payload/bounce/reason")
-                .or_else(|| text("/payload/delivery/smtpResponse"))
-                .unwrap_or_else(|| "bounced".to_string());
+            let reason = failure_reason(&event).unwrap_or_else(|| "bounced".to_string());
             let outcome = Outcome::Bounced {
                 permanent: label.eq_ignore_ascii_case("hard"),
                 label,
@@ -144,10 +167,22 @@ pub fn parse_event(event: Value) -> Result<EmailEvent, String> {
         }
         "complained" => ("email.complained", Outcome::Complained),
         "deferred" => ("email.delivery_delayed", Outcome::RecordOnly),
-        "rejected" if text("/payload/rejection/reason").as_deref() == Some("suppressed") => {
-            ("email.suppressed", Outcome::RecordOnly)
+        // Accepted by the send API, then never delivered: without this the
+        // job would stay `sent`. Nothing says the address is dead.
+        "rejected" | "failed" => {
+            let suppressed = text("/payload/rejection/reason").as_deref() == Some("suppressed");
+            let outcome = Outcome::Bounced {
+                permanent: false,
+                reason: failure_reason(&event).unwrap_or_else(|| "not delivered".to_string()),
+                label: kind.clone(),
+            };
+            let event_type = if suppressed {
+                "email.suppressed"
+            } else {
+                "email.failed"
+            };
+            (event_type, outcome)
         }
-        "rejected" | "failed" => ("email.failed", Outcome::RecordOnly),
         other => return Err(format!("unknown Email Sending event '{other}'")),
     };
 
@@ -214,7 +249,7 @@ pub async fn apply(
     };
     let recipients: Vec<String> = event.recipient.iter().cloned().collect();
     match &event.outcome {
-        Outcome::Delivered => deliverability::mark_delivered(&state.pool, job_id).await,
+        Outcome::Delivered => deliverability::mark_delivered(state, job_id).await,
         Outcome::Bounced {
             permanent,
             label,
@@ -555,12 +590,25 @@ mod tests {
             of("deferred", json!({})).event_type,
             "email.delivery_delayed"
         );
-        assert_eq!(of("failed", json!({})).event_type, "email.failed");
+        // Accepted at first, then never delivered: the job says so, and the
+        // address stays usable.
+        let undelivered = |label: &str, reason: &str| Outcome::Bounced {
+            permanent: false,
+            label: label.to_string(),
+            reason: reason.to_string(),
+        };
+        let failed = of("failed", json!({"failure": {"reason": "no MX"}}));
+        assert_eq!(failed.event_type, "email.failed");
+        assert_eq!(failed.outcome, undelivered("failed", "no MX"));
         let suppressed = of("rejected", json!({"rejection": {"reason": "suppressed"}}));
         assert_eq!(suppressed.event_type, "email.suppressed");
-        let spam = of("rejected", json!({"rejection": {"reason": "spam"}}));
+        assert_eq!(suppressed.outcome, undelivered("rejected", "suppressed"));
+        let spam = of(
+            "rejected",
+            json!({"rejection": {"reason": "spam", "detail": "content"}}),
+        );
         assert_eq!(spam.event_type, "email.failed");
-        assert_eq!(spam.outcome, Outcome::RecordOnly);
+        assert_eq!(spam.outcome, undelivered("rejected", "spam: content"));
     }
 
     #[test]
@@ -741,6 +789,13 @@ mod tests {
                 .unwrap();
         assert_eq!((status.as_str(), delivered), ("sent", true));
         assert_eq!(suppressions("reader@example.net").await, vec!["complaint"]);
+
+        // The project hears of a delivery once, whatever the number of
+        // copies delivered.
+        let job = sent_job("copies@example.net", format!("{tag}-e@send.example.com")).await;
+        let told = deliverability::stamp_delivered(&pool, job).await;
+        assert_eq!(told, Some((project.clone(), None)));
+        assert_eq!(deliverability::stamp_delivered(&pool, job).await, None);
 
         // A delivery for a message notifyd did not send leaves no trace.
         let stranger = event(

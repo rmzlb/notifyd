@@ -12,6 +12,11 @@ pub const JOB_ID_METADATA: &str = "notifyd_job_id";
 
 const SMSMODE_MESSAGES_URL: &str = "https://rest.smsmode.com/sms/v1/messages";
 
+/// smsmode's reasons that concern the number or the person: any other provider
+/// would be asked to send what must not or cannot go. `SPAM` is not one: it is
+/// how smsmode refuses a link whose domain it has not whitelisted.
+const SMSMODE_RECIPIENT_REFUSALS: [&str; 2] = ["INVALID_PHONE_NUMBER", "BLACKLISTED"];
+
 /// Longest sender smsmode takes: 11 letters or digits, a number without `+`.
 const SMSMODE_SENDER_MAX: usize = 11;
 
@@ -61,6 +66,9 @@ impl SmsConfig {
     /// at enqueue, so the caller gets the refusal instead of a job that the
     /// worker fails later.
     pub fn sender_refusal(&self, from: &str) -> Option<&'static str> {
+        if self.short_code().is_some() {
+            return None;
+        }
         match self.provider.as_str() {
             // Telnyx sends an alphanumeric sender only through the messaging
             // profile that carries it.
@@ -73,12 +81,25 @@ impl SmsConfig {
             _ => None,
         }
     }
+
+    /// smsmode's short code, when `SMS_FROM` is one. People can only answer
+    /// that sender, so every message leaves from it, whatever `sms.from` says.
+    fn short_code(&self) -> Option<&str> {
+        let from = self.from.as_str();
+        (self.provider == "smsmode"
+            && (5..=6).contains(&from.len())
+            && from.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(from)
+    }
 }
 
 impl SmsConnector {
-    /// The message's own sender (`sms.from`, checked at enqueue), else the
-    /// instance's `SMS_FROM`.
+    /// The instance's short code, else the message's own sender (`sms.from`,
+    /// checked at enqueue), else the instance's `SMS_FROM`.
     fn sender<'a>(&'a self, req: &'a SendRequest) -> &'a str {
+        if let Some(code) = self.config.short_code() {
+            return code;
+        }
         req.metadata
             .get("sms")
             .and_then(|sms| sms.get("from"))
@@ -166,6 +187,7 @@ impl SmsConnector {
             .send()
             .await
             .map_err(|e| ProviderError::transport("smsmode", e))?;
+        let status = response.status().as_u16();
         let mut refused = None;
         let delivery = http_outcome("smsmode", response, |json| {
             refused = smsmode_refusal(json);
@@ -173,9 +195,14 @@ impl SmsConnector {
                 .and_then(Value::as_str)
                 .map(String::from)
         })
-        .await?;
-        if let Some(why) = refused {
-            return Err(ProviderError::permanent("smsmode", why));
+        .await
+        .map_err(|error| ProviderError {
+            // Key refused, credit or right missing.
+            other_provider: matches!(status, 401..=403),
+            ..error
+        })?;
+        if let Some(refusal) = refused {
+            return Err(refusal);
         }
         info!(
             "SMS sent via smsmode to {}",
@@ -323,17 +350,29 @@ fn is_gsm7(text: &str) -> bool {
         .all(|c| DEFAULT.contains(c) || EXTENSION.contains(c))
 }
 
+/// Whether another provider may carry what smsmode refuses for `detail`.
+/// Without a reason, nothing says it could.
+pub(crate) fn smsmode_refusal_is_its_own(detail: Option<&str>) -> bool {
+    detail.is_some_and(|detail| !SMSMODE_RECIPIENT_REFUSALS.contains(&detail))
+}
+
 /// A 201 whose message smsmode already declares undeliverable (no route, no
 /// credit…): the job fails now rather than waiting for a report.
-pub(super) fn smsmode_refusal(json: &Value) -> Option<String> {
+pub(super) fn smsmode_refusal(json: &Value) -> Option<ProviderError> {
     let status = json.get("status")?;
     let value = status.get("value").and_then(Value::as_str)?;
     if !matches!(value, "UNDELIVERABLE" | "UNDELIVERED") {
         return None;
     }
-    Some(match status.get("detail").and_then(Value::as_str) {
+    let detail = status.get("detail").and_then(Value::as_str);
+    let message = match detail {
         Some(detail) => format!("smsmode {value} {detail}"),
         None => format!("smsmode {value}"),
+    };
+    Some(if smsmode_refusal_is_its_own(detail) {
+        ProviderError::other_provider("smsmode", message)
+    } else {
+        ProviderError::permanent("smsmode", message)
     })
 }
 
@@ -363,6 +402,7 @@ pub fn telnyx_message_id(json: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connectors::ProviderErrorKind;
     use serde_json::json;
 
     fn connector() -> SmsConnector {
@@ -585,22 +625,60 @@ mod tests {
         assert_eq!(smsmode_sender("CDMF"), "CDMF");
     }
 
+    /// People can only answer the short code: a message leaving from another
+    /// sender loses its reply, and one refused for a sender it would not use
+    /// is lost.
+    #[test]
+    fn with_a_short_code_every_message_leaves_from_it() {
+        let config = |provider: &str, from: &str| SmsConfig {
+            provider: provider.to_string(),
+            from: from.to_string(),
+            ..connector().config
+        };
+        let asks = |from: &str| req(json!({"sms": {"from": from}}));
+        let shared = SmsConnector::new(config("smsmode", "36034"));
+        for from in ["CDMF", "+33939980009", "+447700900123"] {
+            assert_eq!(shared.sender(&asks(from)), "36034");
+            assert_eq!(shared.config.sender_refusal(from), None);
+        }
+        assert_eq!(shared.sender(&req(json!({}))), "36034");
+        for (provider, from) in [
+            ("smsmode", "Helmai"),
+            ("smsmode", "33939980009"),
+            ("twilio", "36034"),
+        ] {
+            let own = SmsConnector::new(config(provider, from));
+            assert_eq!(own.sender(&asks("CDMF")), "CDMF");
+        }
+    }
+
     #[test]
     fn a_201_smsmode_already_declares_undeliverable_fails_the_job() {
         let accepted = json!({"messageId": "m1", "status": {"value": "ENROUTE"}});
-        assert_eq!(smsmode_refusal(&accepted), None);
+        assert!(smsmode_refusal(&accepted).is_none());
         let delivered = json!({"messageId": "m1", "status": {"value": "DELIVERED"}});
-        assert_eq!(smsmode_refusal(&delivered), None);
-        let no_route = json!({"messageId": "m1", "status": {"value": "UNDELIVERABLE", "detail": "ROUTE_NOT_AVAILABLE"}});
-        assert_eq!(
-            smsmode_refusal(&no_route).as_deref(),
-            Some("smsmode UNDELIVERABLE ROUTE_NOT_AVAILABLE")
-        );
-        let bare = json!({"messageId": "m1", "status": {"value": "UNDELIVERED"}});
-        assert_eq!(
-            smsmode_refusal(&bare).as_deref(),
-            Some("smsmode UNDELIVERED")
-        );
-        assert_eq!(smsmode_refusal(&json!({})), None);
+        assert!(smsmode_refusal(&delivered).is_none());
+        assert!(smsmode_refusal(&json!({})).is_none());
+        // Another provider can send what the account, its routes or its link
+        // filter refuse, never what concerns the number or the person.
+        for (detail, other_provider) in [
+            (Some("INSUFFICIENT_CREDIT"), true),
+            (Some("DAILY_LIMIT_EXCEEDED"), true),
+            (Some("ORGANISATION_MONTHLY_LIMIT_EXCEEDED"), true),
+            (Some("ROUTE_NOT_AVAILABLE"), true),
+            (Some("INVALID_PHONE_NUMBER"), false),
+            (Some("BLACKLISTED"), false),
+            (Some("SPAM"), true),
+            (None, false),
+        ] {
+            let refused = smsmode_refusal(
+                &json!({"messageId": "m1", "status": {"value": "UNDELIVERABLE", "detail": detail}}),
+            )
+            .expect("a refusal");
+            assert_eq!(refused.kind, ProviderErrorKind::Permanent);
+            assert_eq!(refused.other_provider, other_provider, "{detail:?}");
+            let reason = detail.map(|d| format!(" {d}")).unwrap_or_default();
+            assert_eq!(refused.message, format!("smsmode UNDELIVERABLE{reason}"));
+        }
     }
 }

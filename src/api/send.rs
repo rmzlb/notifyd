@@ -35,12 +35,30 @@ pub fn extract_api_key(headers: &HeaderMap) -> &str {
         .trim()
 }
 
+/// The project of a request, within its rate limit.
 pub async fn extract_project(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<Project, (StatusCode, Json<Value>)> {
-    let api_key = extract_api_key(headers);
+    let project = find_project(state, extract_api_key(headers)).await?;
+    if !state
+        .rate_limiter
+        .check(&project.id, project.rate_limit)
+        .await
+    {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": "Rate limit exceeded"})),
+        ));
+    }
+    Ok(project)
+}
 
+/// The project that holds this key. Costs it nothing of its rate limit.
+pub async fn find_project(
+    state: &AppState,
+    api_key: &str,
+) -> Result<Project, (StatusCode, Json<Value>)> {
     if api_key.is_empty() {
         return Err((
             StatusCode::UNAUTHORIZED,
@@ -51,12 +69,6 @@ pub async fn extract_project(
     // 1. Check TOML config (fast path, constant-time compare)
     for (id, proj) in &state.config.projects {
         if constant_time_eq(proj.api_key.as_bytes(), api_key.as_bytes()) {
-            if !state.rate_limiter.check(id, 600).await {
-                return Err((
-                    StatusCode::TOO_MANY_REQUESTS,
-                    Json(json!({"error": "Rate limit exceeded"})),
-                ));
-            }
             return Ok(Project {
                 id: id.clone(),
                 rate_limit: 600,
@@ -76,26 +88,17 @@ pub async fn extract_project(
     .await
     .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "DB error"}))))?;
 
-    if let Some((id, rate_limit, channels)) = row {
-        // Rate limit check
-        let limit = rate_limit.unwrap_or(600) as u32;
-        if !state.rate_limiter.check(&id, limit).await {
-            return Err((
-                StatusCode::TOO_MANY_REQUESTS,
-                Json(json!({"error": "Rate limit exceeded"})),
-            ));
-        }
-        return Ok(Project {
-            id,
-            rate_limit: limit,
-            channels: channels.unwrap_or_default(),
-        });
-    }
-
-    Err((
-        StatusCode::UNAUTHORIZED,
-        Json(json!({"error": "Invalid API key"})),
-    ))
+    let (id, rate_limit, channels) = row.ok_or_else(|| {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"error": "Invalid API key"})),
+        )
+    })?;
+    Ok(Project {
+        id,
+        rate_limit: rate_limit.unwrap_or(600) as u32,
+        channels: channels.unwrap_or_default(),
+    })
 }
 
 /// Constant-time byte comparison to prevent timing attacks on API key validation
@@ -476,7 +479,12 @@ pub async fn send_notification(
             "rcs" => rcs_from,
             _ => None,
         };
-        if let Some(reason) = state.config.connectors.refusal(channel, sender_override) {
+        if let Some(reason) =
+            state
+                .config
+                .connectors
+                .project_refusal(&project.id, channel, sender_override)
+        {
             tracing::warn!("project {} asked for {}: {}", project.id, channel, reason);
             skipped.push(json!({ "channel": channel, "reason": reason }));
             refusals.push(reason);
@@ -526,12 +534,7 @@ pub async fn send_notification(
         &email_recipient,
         req.cc.as_deref(),
         &reply_to_requested,
-        state
-            .config
-            .connectors
-            .email
-            .as_ref()
-            .map(|email| email.provider.as_str()),
+        &state.config.connectors.email_providers(),
     )
     .map_err(|error| {
         (
@@ -901,15 +904,15 @@ fn looks_like_email(value: &str) -> bool {
             .is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.'))
 }
 
-/// Several reply addresses are sent only by the `resend` provider, whose API
-/// takes a list; the others take one address, so several are refused here
-/// rather than cut down in the connector.
+/// Several reply addresses are sent only by the `resend` provider, primary or
+/// fallback, whose API takes a list; the others take one address, so several
+/// are refused here rather than cut down in the connector.
 fn validate_email_envelope(
     channels: &[String],
     recipient: &str,
     cc: Option<&[String]>,
     reply_to: &[String],
-    email_provider: Option<&str>,
+    email_providers: &[&str],
 ) -> Result<(Vec<String>, Vec<String>), String> {
     const MAX_CC_RECIPIENTS: usize = 10;
     const MAX_REPLY_TO_ADDRESSES: usize = 10;
@@ -955,7 +958,7 @@ fn validate_email_envelope(
             "An email cannot contain more than {MAX_REPLY_TO_ADDRESSES} reply_to addresses"
         ));
     }
-    if normalized_reply_to.len() > 1 && email_provider != Some("resend") {
+    if normalized_reply_to.len() > 1 && !email_providers.contains(&"resend") {
         return Err(
             "Several reply_to addresses need the resend email provider: this instance takes one"
                 .to_string(),
@@ -1134,12 +1137,27 @@ mod tests {
             "SUPPLIER@example.com",
             Some(&cc),
             &[" orders@example.com ".to_string()],
-            Some("cloudflare"),
+            &["cloudflare"],
         )
         .expect("valid envelope");
 
         assert_eq!(cc, vec!["Buyer@example.com"]);
         assert_eq!(reply_to, vec!["orders@example.com"]);
+    }
+
+    #[test]
+    fn several_reply_to_addresses_leave_through_a_resend_fallback() {
+        let email = vec!["email".to_string()];
+        let several = vec![
+            "orders@example.com".to_string(),
+            "desk@example.com".to_string(),
+        ];
+        let sent_by = |providers: &[&str]| {
+            validate_email_envelope(&email, "supplier@example.com", None, &several, providers)
+                .map(|(_, reply_to)| reply_to)
+        };
+        assert_eq!(sent_by(&["cloudflare", "resend"]), Ok(several.clone()));
+        assert!(sent_by(&["cloudflare", "smtp"]).is_err());
     }
 
     #[test]
@@ -1151,21 +1169,16 @@ mod tests {
             "reply+42@helmai.ai".to_string(),
         ];
 
-        let (_, reply_to) = validate_email_envelope(
-            &email,
-            "insurer@example.com",
-            None,
-            &several,
-            Some("resend"),
-        )
-        .expect("Resend takes several reply addresses");
+        let (_, reply_to) =
+            validate_email_envelope(&email, "insurer@example.com", None, &several, &["resend"])
+                .expect("Resend takes several reply addresses");
         assert_eq!(reply_to, vec!["Reply+42@helmai.ai", "desk@example.com"]);
 
-        for provider in [Some("cloudflare"), Some("smtp"), Some("agentmail"), None] {
+        for providers in [&["cloudflare"][..], &["smtp"], &["agentmail"], &[]] {
             assert!(
-                validate_email_envelope(&email, "insurer@example.com", None, &several, provider)
+                validate_email_envelope(&email, "insurer@example.com", None, &several, providers)
                     .is_err(),
-                "{provider:?} must refuse several reply addresses"
+                "{providers:?} must refuse several reply addresses"
             );
         }
         assert!(validate_email_envelope(
@@ -1173,7 +1186,7 @@ mod tests {
             "insurer@example.com",
             None,
             &["desk@example.com".to_string(), "not-an-address".to_string()],
-            Some("resend"),
+            &["resend"],
         )
         .is_err());
     }
@@ -1207,7 +1220,7 @@ mod tests {
             "subscriber-1",
             Some(&["buyer@example.com".to_string()]),
             &[],
-            Some("resend"),
+            &["resend"],
         )
         .is_err());
         assert!(validate_email_envelope(
@@ -1215,7 +1228,7 @@ mod tests {
             "supplier@example.com",
             Some(&["invalid".to_string()]),
             &[],
-            Some("resend"),
+            &["resend"],
         )
         .is_err());
     }
@@ -1339,7 +1352,11 @@ pub async fn batch_notification(
                 "rcs" => rcs_from,
                 _ => None,
             };
-            let reason = state.config.connectors.refusal(channel, sender_override)?;
+            let reason =
+                state
+                    .config
+                    .connectors
+                    .project_refusal(&project.id, channel, sender_override)?;
             Some((channel, reason))
         })
         .collect();

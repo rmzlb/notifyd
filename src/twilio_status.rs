@@ -623,7 +623,7 @@ mod tests {
         let job = processing_sms_job(&pool, &project).await;
         let changed = record(&pool, job, SID, "failed", Some("30008")).await;
         assert_eq!(event(changed.unwrap()), Some("job.bounced"));
-        crate::worker::mark_sent(&pool, job, &twilio(SID))
+        crate::worker::mark_sent(&pool, job, &twilio(SID), false)
             .await
             .unwrap();
         assert_eq!(
@@ -643,7 +643,7 @@ mod tests {
         let job = processing_sms_job(&pool, &project).await;
         let changed = record(&pool, job, EARLIER, "undelivered", Some("30003")).await;
         assert_eq!(event(changed.unwrap()), Some("job.bounced"));
-        crate::worker::mark_sent(&pool, job, &twilio(SID))
+        crate::worker::mark_sent(&pool, job, &twilio(SID), false)
             .await
             .unwrap();
         assert_eq!(

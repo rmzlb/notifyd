@@ -27,7 +27,11 @@ pub async fn list_channels(
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
     let project = extract_project(&state, &headers).await?;
     let allowed = project_channels(&state, &project.id).await?;
-    Ok(Json(channel_report(&state.config.connectors, &allowed)))
+    Ok(Json(channel_report(
+        &state.config.connectors,
+        &project.id,
+        &allowed,
+    )))
 }
 
 /// The project's channel list: `notifyd.toml` for a configured project, the
@@ -54,7 +58,7 @@ async fn project_channels(
     Ok(channels.flatten().unwrap_or_default())
 }
 
-fn channel_report(connectors: &ConnectorsConfig, allowed: &[String]) -> Value {
+fn channel_report(connectors: &ConnectorsConfig, project: &str, allowed: &[String]) -> Value {
     let channels: Map<String, Value> = REPORTED
         .iter()
         .map(|channel| {
@@ -65,7 +69,7 @@ fn channel_report(connectors: &ConnectorsConfig, allowed: &[String]) -> Value {
                 channel.as_str().to_string(),
                 json!({
                     "allowed": listed,
-                    "configured": connectors.refusal(channel.as_str(), None).is_none(),
+                    "configured": connectors.project_refusal(project, channel.as_str(), None).is_none(),
                 }),
             )
         })
@@ -89,7 +93,7 @@ mod tests {
         .expect("valid connectors table");
         let allowed = vec!["email".to_string(), "sms".to_string(), "inapp".to_string()];
 
-        let report = channel_report(&connectors, &allowed);
+        let report = channel_report(&connectors, "example", &allowed);
         let channels = &report["channels"];
 
         assert_eq!(channels["email"]["allowed"], true);
