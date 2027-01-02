@@ -733,7 +733,8 @@ curl -X POST http://localhost:3400/v1/admin/webhooks \
 
 Payload: `{"event", "job_id", "channel", "subscriber_id", "timestamp"}`. It is
 signed with HMAC-SHA256 over the raw body, hex digest in the
-`X-Notifyd-Signature` header. Each event is posted once, without retry, and
+`X-Notifyd-Signature` header. A receiver that does not answer `2xx` is called
+again after 20 s, 2 min and 10 min (the same body, so an event may come twice), and
 events of one job can arrive in any order: `job.sent` may come after
 `job.delivered` or `job.bounced`. The job (`GET /v1/jobs/:id`) stays the source
 of truth.
